@@ -37,6 +37,20 @@ class HAClient:
         except (urllib.error.URLError, OSError):
             return False
 
+    def render_template(self, template: str) -> str | None:
+        """A Jinja template rendered by Home Assistant (None when it can't be reached)."""
+        req = urllib.request.Request(
+            f"{self._base}/api/template",
+            data=json.dumps({"template": template}).encode(),
+            headers=self._headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                return resp.read().decode().strip()
+        except (urllib.error.URLError, OSError, UnicodeDecodeError):
+            return None
+
     def get_states(self) -> list[dict] | None:
         """Every entity's state in one request (None when HA can't be reached)."""
         req = urllib.request.Request(f"{self._base}/api/states", headers=self._headers)
@@ -173,9 +187,24 @@ class LightSender:
         self._pending: dict[str, dict] = {}     # entity → {"brightness": 0-1, "hs": (h, s), "final": bool}
         self._last: dict[str, float] = {}       # entity → when it was last sent
         self._fades: dict[str, bool] = {}       # entity → can it fade (asked once)
+        self._matter: dict[str, bool] = {}      # entity → is it a Matter light (asked once)
         self._threads: set[str] = set()         # lights with a sender thread
 
     TRANSITION = 32     # Home Assistant LightEntityFeature.TRANSITION
+
+    def is_matter(self, entity_id: str) -> bool:
+        """Whether the light is connected through Home Assistant's Matter
+        integration (asked once, on the sender thread). Matter lights (seen with
+        Govee) report a colour sent with a transition as done but don't show it:
+        their colour goes out without one."""
+        if entity_id not in self._matter:
+            answer = self._ha.render_template(f"{{{{ '{entity_id}' in integration_entities('matter') }}}}")
+            if answer is None:
+                return False                    # unknown for now (HA unreachable): ask again next time
+            self._matter[entity_id] = answer.lower() == "true"
+            if self._matter[entity_id]:
+                self._log(f"{entity_id}: Matter light, colour goes out without transition")
+        return self._matter[entity_id]
 
     def can_fade(self, entity_id: str) -> bool:
         """Whether the light's integration supports `transition` (asked once, on the sender thread)."""
@@ -265,6 +294,8 @@ class LightSender:
         fade = round(max(self.FINAL_FADE, self.step_interval(entity_id)) if p["final"] else 1.3 * self.step_interval(entity_id), 2)
         if not self._fades.get(entity_id, True):
             fade = None                             # the integration would ignore it anyway
+        elif ("hs" in p or "kelvin" in p) and self.is_matter(entity_id):
+            fade = None                             # (see is_matter: the colour would not show)
         brightness = p.get("brightness")
         if brightness is not None and round(brightness * 100) <= 0:
             data = {"entity_id": entity_id}
