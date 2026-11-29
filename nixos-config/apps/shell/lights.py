@@ -32,13 +32,26 @@
                                        button   (small, arrow) a bigger colour
                                                 popup: not built yet
 
+  lights button (two bulbs, first)   all lights selected (the side panel's control
+                                     page then drives them all); highlighted while
+                                     all are; tapped then: none. Not in edit mode.
+
 A light shows what its Home Assistant light is doing: `level` (brightness
 0-1, 0 = off) and `color`; the file fades both over 1.5 s. Until a light is
-connected to one (`entities`, a later step), it shows the not-connected icon
-and a tap switches only its look (level 1 / 0, kept in the file below).
-Connected, both directions: a tap/drag here goes to Home Assistant, and
-changes from elsewhere (the phone app, a switch) arrive through
-`show_ha_state`, which maps HA's state to level and colour.
+connected to one (`entities`, the settings page's list), it shows the
+not-connected icon and a tap switches only its look (level 1 / 0, kept in the
+file below). Connected, both directions:
+  here → HA   a tap (on/off, back to the brightness it had), the brightness
+              ring, the wheel (hue, full saturation), the temperature ring
+              (colour_temp_kelvin) go out through LightSender (light_client):
+              steps while dragging, paced per light, and the final value once
+              the control rests (REST)
+  HA → here   all states every POLL seconds (/api/states, one request): level,
+              colour, and wheel/temperature from HA's colour mode. A light
+              changed here is left alone for QUIET seconds, so HA's lagging
+              state doesn't pull the controls back.
+Lights that can't follow a drag smoothly can be listed in secrets.json:
+  "lights_final_only": ["light.wohnzimmer_decke"]   (only the final value)
 
 The lights are kept in ~/.config/homy/lights.json:
   {"markers": [{"x": 375, "y": 176, "large": true}, …]}
@@ -47,6 +60,7 @@ size (the settings switch; missing = small).
 
   homy-hmi → here   number lights/add 1|0|2                  the button: down, up, slid off
                     number lights/editPress 1|0|2            the gear
+                    number lights/selectAll 1|0|2            the lights button (first)
                     number lights/floorplan/markers/3/x 280  a light was dragged (edit mode)
                     number lights/floorplan/markers/3/press  a light: 1 down, 0 up, 2 slid off
                     number lights/floorplan/planPress        the plan (also under a light or the panel)
@@ -65,6 +79,7 @@ size (the settings switch; missing = small).
   here → homy-hmi   list lights/floorplan/markers add PlacedLightInterface   one more light
                     number lights/floorplan/markers/3/x 245  its marker's top left
                     number lights/edit 1                     the gear highlighted
+                    number lights/allSelected 1              the lights button highlighted
                     number lights/scroll 0                   the pages don't scroll
                     number lights/panel 1                    the side panel in (0: out)
                     number lights/sidePanel/page 1           its page: 0 none, 1 settings,
@@ -94,7 +109,7 @@ import threading
 import time
 from pathlib import Path
 
-from light_client import HAClient
+from light_client import HAClient, LightSender
 
 SECRETS = Path.home() / ".config" / "home-app" / "secrets.json"
 STORE = Path.home() / ".config" / "homy" / "lights.json"
@@ -109,6 +124,9 @@ SLID = 0.25             # a switch's knob moved this far (of its way): slid, not
 PAN_MAX = 287           # px the plan can move left with the side panel open: its right
                         # edge clear of the panel (the file clamps the same, "Plan pan")
 PAN_TAP = 8             # px: a plan touch that moved less is still a tap
+POLL = 2.0              # s: Home Assistant's light states are fetched this often
+QUIET = 3.0             # s: after a change from here, HA's (lagging) state of that light is ignored
+REST = 0.4              # s: a control resting this long sends its final value
 HOLD = 0.5              # s: a light held this long is selected instead of switched
 SAME_TOUCH = 0.1        # s: a plan press this close to a light press is that light's touch
 DEFAULT_COLOR = "#EADFB6"   # the ring of a light with no colour (white light, not connected)
@@ -161,6 +179,12 @@ class Lights:
         except (OSError, json.JSONDecodeError):
             secrets = {}
         self.ha = HAClient(secrets.get("ha_url", "http://localhost:8123"), secrets.get("ha_token", ""))
+        self.sender = LightSender(self.ha, final_only=secrets.get("lights_final_only", []),
+                                  log=lambda msg: log(f"lights: {msg}"))
+        self.quiet_until: dict[str, float] = {}  # HA light → its state is ignored until then
+        self.final_values: dict[str, dict] = {}  # HA light → what goes out once the control rests
+        self.final_timer: threading.Timer | None = None
+        self.polling = False
         self.ha_lights: list[dict] = []          # Home Assistant's lights: {"entity_id", "name"}
         self.ha_error = ""                       # why the list is empty, if it is
         self.rows_shown: tuple | None = None     # what the list rows show now
@@ -175,6 +199,7 @@ class Lights:
         """homy-hmi (re)started: watch the buttons, show the lights."""
         self.send("watch lights/add")
         self.send("watch lights/editPress")
+        self.send("watch lights/selectAll")
         self.send("watch lights/floorplan/planPress")
         self.send("watch lights/pan")
         self.send("watch lights/sidePanel/press")
@@ -190,6 +215,9 @@ class Lights:
             self.send(f"list {LIST} clear")
             for m in range(len(self.markers)):
                 self._add_item(m)
+            if not self.polling:
+                self.polling = True
+                threading.Thread(target=self._poll_ha, daemon=True).start()
 
     def on_number(self, path: str, value: float) -> bool:
         if not path.startswith("lights/"):
@@ -208,6 +236,9 @@ class Lights:
                         self._show_edit_item(m)
                     if not self.edit:
                         self._save()
+            elif path == "lights/selectAll":
+                if self._tapped(path, value):
+                    self._select_all()
             elif path.startswith(LIST + "/") and path.endswith(("/x", "/y")):
                 self._dragged(int(path.split("/")[3]), path[-1], value)
             elif path.startswith(LIST + "/") and path.endswith("/press"):
@@ -280,10 +311,114 @@ class Lights:
         # 2: slid off, nothing
 
     def _toggle_level(self, m: int):
-        """on/off. Not connected to Home Assistant yet: only the light's look."""
+        """on/off: on, back to the brightness it had. Not connected: only its look."""
         mk = self.markers[m]
-        mk["level"] = 0.0 if mk.get("level", 0) > 0 else 1.0
+        if mk.get("level", 0) > 0:
+            mk["last_level"], mk["level"] = mk["level"], 0.0
+        else:
+            mk["level"] = mk.get("last_level") or 1.0
         self._show_state(m)
+        self._to_ha([m], final=True, brightness=mk["level"])
+        if m in self._control_lights():
+            self._show_control()
+        self._save()
+
+    def _select_all(self):
+        """the lights button: all lights selected, or none when they all are"""
+        if self.edit or not self.markers:
+            return
+        if len(self.selected) == len(self.markers):
+            self._clear_selection()
+            return
+        for m in range(len(self.markers)):
+            if m not in self.selected:
+                self.selected.add(m)
+                self.send(f"number {LIST}/{m}/marker/selected 1")
+        self._show_edit()
+
+    # ── Home Assistant ───────────────────────────────────────────────────────
+
+    def _to_ha(self, lights: list[int], final: bool = False, **values):
+        """values (brightness 0-1, hs (hue, saturation 0-1), kelvin) → the HA
+        lights of these lights. A step (final=False) is followed by the final
+        value once the controls rest REST seconds."""
+        now = time.monotonic()
+        for m in lights:
+            for e in self.markers[m].get("entities", []):
+                self.sender.update(e, final=final, **values)
+                self.quiet_until[e] = now + QUIET
+                if final:
+                    self.final_values.pop(e, None)
+                    continue
+                p = self.final_values.setdefault(e, {})
+                if "hs" in values:
+                    p.pop("kelvin", None)
+                if "kelvin" in values:
+                    p.pop("hs", None)
+                p.update(values)
+        if not final and self.final_values:
+            if self.final_timer:
+                self.final_timer.cancel()
+            self.final_timer = threading.Timer(REST, self._send_final)
+            self.final_timer.daemon = True
+            self.final_timer.start()
+
+    def _send_final(self):
+        with self.lock:
+            self.final_timer = None
+            values, self.final_values = self.final_values, {}
+            now = time.monotonic()
+            for e, v in values.items():
+                self.sender.update(e, final=True, **v)
+                self.quiet_until[e] = now + QUIET
+
+    def _turned_on(self, m: int) -> dict:
+        """a colour picked for a light that is off turns it on (as HA does):
+        here too, at the brightness it had"""
+        mk = self.markers[m]
+        if mk.get("level", 0) > 0:
+            return {}
+        mk["level"] = mk.get("last_level") or 1.0
+        return {"brightness": mk["level"]}
+
+    def _poll_ha(self):
+        """Home Assistant's light states → the lights connected to them (in the background)"""
+        while True:
+            states = self.ha.get_states()
+            if states is not None:
+                by_id = {s.get("entity_id"): s for s in states if isinstance(s, dict)}
+                now = time.monotonic()
+                with self.lock:
+                    for m, mk in enumerate(self.markers):
+                        entities = mk.get("entities") or []
+                        if entities and entities[0] in by_id and now >= self.quiet_until.get(entities[0], 0):
+                            self._show_ha_state(m, by_id[entities[0]])
+            time.sleep(POLL)
+
+    def _show_ha_state(self, m: int, state: dict):
+        """a Home Assistant light state → light m's level, colour, hue/temperature"""
+        attrs = state.get("attributes", {}) or {}
+        on = state.get("state") == "on"
+        new = {"level": round((attrs.get("brightness") or 255) / 255, 3) if on else 0.0}
+        kelvin, hs = attrs.get("color_temp_kelvin"), attrs.get("hs_color")
+        if on and attrs.get("color_mode") == "color_temp" and kelvin:
+            k = max(KELVIN_WARM, min(KELVIN_COLD, float(kelvin)))
+            t = (KELVIN_COLD - k) / (KELVIN_COLD - KELVIN_WARM)
+            new.update(mode="temperature", kelvin=round(k), color=_temperature_hex(t))
+        elif on and hs and len(hs) >= 2:
+            r, g, b = colorsys.hsv_to_rgb((float(hs[0]) % 360) / 360, _clamp(float(hs[1]) / 100), 1.0)
+            new.update(mode="color", hue=round(float(hs[0]) % 360, 1),
+                       color="#{:02X}{:02X}{:02X}".format(round(r * 255), round(g * 255), round(b * 255)))
+        mk = self.markers[m]
+        if all(mk.get(k) == v for k, v in new.items()):
+            return
+        if mk.get("level", 0) > 0 and new["level"] == 0:
+            mk["last_level"] = mk["level"]
+        mk.update(new)
+        self._show_state(m)
+        lights = self._control_lights()
+        if lights and lights[0] == m:
+            self._show_control()
         self._save()
 
     def _toggle_large(self, m: int):
@@ -345,7 +480,7 @@ class Lights:
     # Brightness ring, and per light either the colour wheel (mode "color") or
     # the temperature ring (mode "temperature"), switched by the upright switch.
     # It shows the first selected light; a change goes to all selected lights.
-    # Not connected to Home Assistant yet: the lights' look on the plan only.
+    # A light connected to Home Assistant follows (see _to_ha); the others: their look only.
 
     def _control_lights(self) -> list[int]:
         return [] if self.edit else sorted(self.selected)
@@ -376,15 +511,32 @@ class Lights:
         if not lights:
             return
         mode = "color" if self.markers[lights[0]].get("mode") == "temperature" else "temperature"
-        for m in lights:
-            self.markers[m]["mode"] = mode
+        for m in lights:                          # the lights take that mode's colour (if they have one)
+            mk = self.markers[m]
+            mk["mode"] = mode
+            if mode == "temperature" and "kelvin" in mk:
+                t = (KELVIN_COLD - mk["kelvin"]) / (KELVIN_COLD - KELVIN_WARM)
+                mk["color"] = _temperature_hex(t)
+                self._to_ha([m], final=True, kelvin=mk["kelvin"], **self._turned_on(m))
+            elif mode == "color" and mk.get("hue") is not None:
+                mk["color"] = _hue_hex(mk["hue"])
+                self._to_ha([m], final=True, hs=(mk["hue"], 1.0), **self._turned_on(m))
+            self._show_state(m)
         self._show_control()
         self._save()
 
     def _set_brightness(self, value: float):
-        for m in self._control_lights():
-            self.markers[m]["level"] = _clamp(value)
+        level = _clamp(value)
+        lights = self._control_lights()
+        if lights and abs(level - self.markers[lights[0]].get("level", 0.0)) < 0.005:
+            return                                # what was shown here, reported back: no change
+        for m in lights:
+            mk = self.markers[m]
+            if mk.get("level", 0) > 0 and level == 0:
+                mk["last_level"] = mk["level"]
+            mk["level"] = level
             self._show_state(m)
+        self._to_ha(lights, brightness=level)
         self._save_soon()
 
     def _wheel_moved(self):
@@ -393,19 +545,31 @@ class Lights:
         if math.hypot(x, y) < 4:                  # the very middle has no hue
             return
         hue = (math.degrees(math.atan2(y, x)) + HUE_AT_RIGHT) % 360
+        hue = round(hue, 1)
+        lights = self._control_lights()
+        if lights and self.markers[lights[0]].get("hue") is not None and abs((hue - self.markers[lights[0]]["hue"] + 180) % 360 - 180) < 1:
+            return
         color = _hue_hex(hue)
         self.send(f"color {PANEL}/wheel/color {color}")
-        for m in self._control_lights():
-            self.markers[m].update(hue=round(hue, 1), color=color)
+        for m in lights:
+            on = self._turned_on(m)
+            self.markers[m].update(hue=hue, color=color)
             self._show_state(m)
+            self._to_ha([m], hs=(hue, 1.0), **on)
         self._save_soon()
 
     def _set_temperature(self, value: float):
         t = _clamp(value)
+        kelvin = round(KELVIN_COLD - t * (KELVIN_COLD - KELVIN_WARM))
+        lights = self._control_lights()
+        if lights and abs(kelvin - self.markers[lights[0]].get("kelvin", -100)) < 10:
+            return
         color = _temperature_hex(t)
-        for m in self._control_lights():
-            self.markers[m].update(kelvin=round(KELVIN_COLD - t * (KELVIN_COLD - KELVIN_WARM)), color=color)
+        for m in lights:
+            on = self._turned_on(m)
+            self.markers[m].update(kelvin=kelvin, color=color)
             self._show_state(m)
+            self._to_ha([m], kelvin=kelvin, **on)
         self._save_soon()
 
     def _save_soon(self):
@@ -526,22 +690,6 @@ class Lights:
         self.send(f"number {LIST}/{m}/marker/level {round(mk.get('level', 0.0), 3)}")
         self.send(f"color {LIST}/{m}/marker/color {mk.get('color') or DEFAULT_COLOR}")
 
-    def show_ha_state(self, m: int, state: dict):
-        """a Home Assistant light state (from /api/states or a state_changed
-        event) → light m's level and colour"""
-        attrs = state.get("attributes", {})
-        if state.get("state") != "on":
-            level = 0.0
-        else:
-            level = (attrs.get("brightness") or 255) / 255
-        rgb = attrs.get("rgb_color")
-        color = "#{:02X}{:02X}{:02X}".format(*rgb) if rgb and len(rgb) == 3 else None
-        with self.lock:
-            mk = self.markers[m]
-            if mk.get("level") != level or mk.get("color") != color:
-                mk["level"], mk["color"] = level, color
-                self._show_state(m)
-
     def _icon(self, m: int) -> int:
         if self.edit:
             return ICON_MOVE
@@ -561,6 +709,7 @@ class Lights:
         self.markers.append({"x": x, "y": y})
         self._save()
         self._add_item(len(self.markers) - 1)
+        self._show_edit()                         # (the lights button: not all selected any more)
         self.log(f"lights: light {len(self.markers) - 1} added at {x:.0f},{y:.0f}")
 
     def _free_spot(self) -> tuple[float, float]:
@@ -613,6 +762,8 @@ class Lights:
         self.send(f"number lights/edit {1 if self.edit else 0}")
         self.send(f"number lights/scroll {0 if self.edit or self.selected else 1}")
         self.send(f"number lights/panel {1 if self.selected else 0}")
+        all_selected = bool(self.markers) and len(self.selected) == len(self.markers) and not self.edit
+        self.send(f"number lights/allSelected {1 if all_selected else 0}")
         pannable = bool(self.selected) and not self.edit   # editing drags lights, not the plan
         self.send(f"number lights/panArea {1 if pannable else 0}")
         if not self.selected and self.pan:        # the panel closed: the plan back in its place
