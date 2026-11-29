@@ -195,15 +195,16 @@ class LightSender:
     def is_matter(self, entity_id: str) -> bool:
         """Whether the light is connected through Home Assistant's Matter
         integration (asked once, on the sender thread). Matter lights (seen with
-        Govee) report a colour sent with a transition as done but don't show it:
-        their colour goes out without one."""
+        a Govee H6076) report a colour sent with a transition as done but don't
+        show it; the same colour without one (HA's own colour picker, and this
+        app before "add light fading") works. So they get no transition at all."""
         if entity_id not in self._matter:
             answer = self._ha.render_template(f"{{{{ '{entity_id}' in integration_entities('matter') }}}}")
             if answer is None:
                 return False                    # unknown for now (HA unreachable): ask again next time
             self._matter[entity_id] = answer.lower() == "true"
             if self._matter[entity_id]:
-                self._log(f"{entity_id}: Matter light, colour goes out without transition")
+                self._log(f"{entity_id}: Matter light, commands go out without transition")
         return self._matter[entity_id]
 
     def can_fade(self, entity_id: str) -> bool:
@@ -294,8 +295,8 @@ class LightSender:
         fade = round(max(self.FINAL_FADE, self.step_interval(entity_id)) if p["final"] else 1.3 * self.step_interval(entity_id), 2)
         if not self._fades.get(entity_id, True):
             fade = None                             # the integration would ignore it anyway
-        elif ("hs" in p or "kelvin" in p) and self.is_matter(entity_id):
-            fade = None                             # (see is_matter: the colour would not show)
+        elif self.is_matter(entity_id):
+            fade = None                             # (see is_matter: as the first, working version: no transition)
         brightness = p.get("brightness")
         if brightness is not None and round(brightness * 100) <= 0:
             data = {"entity_id": entity_id}
