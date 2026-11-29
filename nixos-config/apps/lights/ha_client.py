@@ -157,13 +157,17 @@ class LightSender:
 
     FINAL_FADE = 0.8    # s: fade for a finished change (drag released, scene applied)
 
-    def __init__(self, ha: HAClient, interval: float = 0.3, final_only=(), log=None):
+    MAX_STEP = 1.2      # s: drag steps at least this often, however slow the light seems
+
+    def __init__(self, ha: HAClient, interval: float = 0.3, final_only=(), log=None, on_result=None):
         """final_only: lights that get no steps during a drag at all (they fade
-        but can't follow: e.g. a bulb that queues commands internally)."""
+        but can't follow: e.g. a bulb that queues commands internally).
+        on_result(entity_id, ok): called after each command (on the sender thread)."""
         import threading
         self._ha, self._interval = ha, interval
         self._final_only = set(final_only)
         self._log = log or (lambda msg: print(f"[lights] {msg}", flush=True))
+        self._on_result = on_result
         self._latency: dict[str, float] = {}    # entity → seconds HA takes to confirm a command (smoothed)
         self._wake = threading.Condition()
         self._pending: dict[str, dict] = {}     # entity → {"brightness": 0-1, "hs": (h, s), "final": bool}
@@ -190,7 +194,7 @@ class LightSender:
 
     def step_interval(self, entity_id: str) -> float:
         """Seconds between two steps of a drag for this light (also: how long each fades)."""
-        return max(self._interval, 3 * self._latency.get(entity_id, 0))
+        return min(self.MAX_STEP, max(self._interval, 3 * self._latency.get(entity_id, 0)))
 
     def update(self, entity_id: str, brightness: float | None = None,
                hs: tuple[float, float] | None = None, final: bool = False,
@@ -238,14 +242,18 @@ class LightSender:
                         held.setdefault(key, value)
                 continue
             started = self._last[entity_id] = time.monotonic()
-            self._send(entity_id, p)
+            ok = self._send(entity_id, p)
+            if self._on_result:
+                self._on_result(entity_id, ok)
+            if not ok:
+                continue                        # a failed call says nothing about the light's speed
             took = time.monotonic() - started
             before = self._latency.get(entity_id)
             self._latency[entity_id] = took if before is None else 0.7 * before + 0.3 * took
-            if before is None or abs(self.step_interval(entity_id) - max(self._interval, 3 * before)) > 0.2:
+            if before is None or abs(self.step_interval(entity_id) - min(self.MAX_STEP, max(self._interval, 3 * before))) > 0.2:
                 self._log(f"{entity_id}: confirms in {took * 1000:.0f} ms, drag steps every {self.step_interval(entity_id):.1f} s")
 
-    def _send(self, entity_id: str, p: dict):
+    def _send(self, entity_id: str, p: dict) -> bool:
         # a step fades for as long as the light has until the next one (a bit longer, so they overlap)
         fade = round(max(self.FINAL_FADE, self.step_interval(entity_id)) if p["final"] else 1.3 * self.step_interval(entity_id), 2)
         if not self._fades.get(entity_id, True):
@@ -257,7 +265,8 @@ class LightSender:
                 data["transition"] = fade
             if not self._ha.call_service("light", "turn_off", data):
                 self._log(f"{entity_id}: Home Assistant refused or unreachable: turn_off {data}")
-            return
+                return False
+            return True
         data: dict = {"entity_id": entity_id}
         if fade is not None:
             data["transition"] = fade
@@ -270,3 +279,5 @@ class LightSender:
             data["color_temp_kelvin"] = round(p["kelvin"])
         if not self._ha.call_service("light", "turn_on", data):
             self._log(f"{entity_id}: Home Assistant refused or unreachable: turn_on {data}")
+            return False
+        return True

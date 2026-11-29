@@ -185,10 +185,12 @@ class Lights:
             secrets = {}
         self.ha = HAClient(secrets.get("ha_url", "http://localhost:8123"), secrets.get("ha_token", ""))
         self.sender = LightSender(self.ha, final_only=secrets.get("lights_final_only", []),
-                                  log=lambda msg: log(f"lights: {msg}"))
+                                  log=lambda msg: log(f"lights: {msg}"), on_result=self._sent)
         self.expect: dict[str, tuple[float, dict]] = {}   # HA light → (until, what was sent to it)
         self.final_values: dict[str, dict] = {}  # HA light → what goes out when the finger lifts
         self.touching = False                    # a finger is on the side panel (its controls)
+        self.touch_at = 0.0                      # … since then
+        self.ha_ok: bool | None = None           # Home Assistant answered the last poll (None: not asked yet)
         self.started = False
         self.ha_lights: list[dict] = []          # Home Assistant's lights: {"entity_id", "name"}
         self.ha_error = ""                       # why the list is empty, if it is
@@ -255,7 +257,7 @@ class Lights:
                 self._plan_press(value)
             elif path == "lights/sidePanel/press":
                 if value == 1:                   # the plan underneath reports it too: not a plan tap
-                    self.light_down = time.monotonic()
+                    self.light_down = self.touch_at = time.monotonic()
                     self.touching = True
                 elif value == 0:                 # the finger lifted: the controls' final values
                     self.touching = False
@@ -289,7 +291,8 @@ class Lights:
                 self._set_brightness(value)
             elif path in (f"{PANEL}/wheel/dragX", f"{PANEL}/wheel/dragY"):
                 self.wheel[path[-1]] = value     # X and Y come as two reports: one hue from both
-                self._later("wheel", 0.015)
+                if "wheel" not in self.due:      # (not pushed back by every frame: it'd never run)
+                    self._later("wheel", 0.01)
             elif path == f"{PANEL}/temperature/value":
                 self._set_temperature(value)
             else:
@@ -326,6 +329,9 @@ class Lights:
     def _toggle_level(self, m: int):
         """on/off: on, back to the brightness it had. Not connected: only its look."""
         mk = self.markers[m]
+        if mk.get("entities") and self.ha_ok is False:
+            self.log("lights: Home Assistant not reachable, the light can't be switched")
+            return                                # (its look stays what the light really does)
         if mk.get("level", 0) > 0:
             mk["last_level"], mk["level"] = mk["level"], 0.0
         else:
@@ -382,8 +388,8 @@ class Lights:
         """what HA should report for e once the change arrived: until then (at
         most EXPECT seconds) its reports are older states and are ignored —
         they would pull the light and the controls back"""
-        _, target = self.expect.get(e, (0.0, {}))
-        target = dict(target)
+        until, target = self.expect.get(e, (0.0, {}))
+        target = dict(target) if until > time.monotonic() else {}   # (an expired one is no target any more)
         if "brightness" in values:
             target["level"] = values["brightness"]
         if "hs" in values:
@@ -393,6 +399,14 @@ class Lights:
             target.pop("hue", None)
             target["kelvin"] = values["kelvin"]
         self.expect[e] = (time.monotonic() + EXPECT, target)
+
+    def _sent(self, e: str, ok: bool):
+        """LightSender: a command to e went out (ok) or was lost (HA down, refused).
+        Lost: nothing to wait for — HA's next state is the truth again, and the
+        light and the controls show it."""
+        if not ok:
+            with self.lock:
+                self.expect.pop(e, None)
 
     @staticmethod
     def _arrived(state: dict, target: dict) -> bool:
@@ -440,6 +454,13 @@ class Lights:
                     states[e] = s
             now = time.monotonic()
             with self.lock:
+                if wanted and bool(states) != self.ha_ok:   # HA came up / went away (e.g. still starting)
+                    self.ha_ok = bool(states)
+                    self.log(f"lights: Home Assistant {'reachable' if self.ha_ok else 'NOT reachable'}")
+                    for m in range(len(self.markers)):
+                        self._show_edit_item(m)
+                if self.touching and now - self.touch_at < 15:
+                    states = {}                       # a finger on the controls: don't move them under it
                 for e, s in states.items():
                     until, target = self.expect.get(e, (0.0, {}))
                     if e in self.expect:
@@ -467,6 +488,10 @@ class Lights:
             r, g, b = colorsys.hsv_to_rgb((float(hs[0]) % 360) / 360, _clamp(float(hs[1]) / 100), 1.0)
             new.update(mode="color", hue=round(float(hs[0]) % 360, 1),
                        color="#{:02X}{:02X}{:02X}".format(round(r * 255), round(g * 255), round(b * 255)))
+        if m in self._control_lights():
+            # shown on the control page: the page stays as picked here (HA's
+            # colour mode would switch it back before a colour was even sent)
+            new.pop("mode", None)
         mk = self.markers[m]
         if all(mk.get(k) == v for k, v in new.items()):
             return
@@ -772,7 +797,8 @@ class Lights:
     def _icon(self, m: int) -> int:
         if self.edit:
             return ICON_MOVE
-        return ICON_BULB if self.markers[m].get("entities") else ICON_NOT_CONNECTED
+        connected = self.markers[m].get("entities") and self.ha_ok is not False
+        return ICON_BULB if connected else ICON_NOT_CONNECTED
 
     def _tapped(self, path: str, value: float) -> bool:
         """a tap: the finger went down and came up on the button (2: slid off)"""
