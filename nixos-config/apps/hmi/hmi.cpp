@@ -435,6 +435,12 @@ int main(int argc, char** argv)
     c->movePending = false;
     if (action == GLFW_PRESS)
     {
+      // A touch lands somewhere new without a move before it, but Rive takes
+      // a drag's offset (ListenerAlignTarget preserveOffset, e.g. the Lights
+      // app's plan pan) from the last pointer position it saw: the press would
+      // jump the target by the distance from the previous touch. So the pointer
+      // is moved to the press first (not pressed yet: a hover, no drag).
+      c->machine->pointerMove(p);
       c->machine->pointerDown(p);
       // apply the binds once, without moving time: what the press moved (a
       // drag point a listener reads, e.g. the ring slider's) is up to date
