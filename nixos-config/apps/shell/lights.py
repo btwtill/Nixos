@@ -6,7 +6,7 @@
                                      icon and can be dragged; the pages don't
                                      scroll meanwhile
   a light, tapped                    on/off, when the finger lifts
-  a light, held (HOLD seconds)       selected (orange ring): starts a selection;
+  a light, held (HOLD seconds)       selected (check badge): starts a selection;
                                      the release after it does not switch it
   a light, tapped, while any light   in or out of the selection (not on/off),
   is selected                        so several lights can be selected
@@ -79,7 +79,7 @@ size (the settings switch; missing = small).
                     number lights/floorplan/markers/3/marker/icon 1   0 bulb, 1 move, 2 not connected
                     number lights/floorplan/markers/3/marker/level 0.5  brightness (0: off)
                     color lights/floorplan/markers/3/marker/color #FFD9A0   the ring's colour
-                    number lights/floorplan/markers/3/marker/selected 1   the orange ring
+                    number lights/floorplan/markers/3/marker/selected 1   the check badge
                     number lights/floorplan/markers/3/marker/isLarge 1    large marker (0: small)
 
 The lights are a list in the file (FloorPlan's `markers`, one PlacedLight per
@@ -106,6 +106,9 @@ PLAN_W, PLAN_H = 750, 353
 SPACING = 110           # new lights are placed at least this far apart
 SAVE_AFTER = 1.0        # s: a dragged light is saved once it rests this long
 SLID = 0.25             # a switch's knob moved this far (of its way): slid, not tapped
+PAN_MAX = 287           # px the plan can move left with the side panel open: its right
+                        # edge clear of the panel (the file clamps the same, "Plan pan")
+PAN_TAP = 8             # px: a plan touch that moved less is still a tap
 HOLD = 0.5              # s: a light held this long is selected instead of switched
 SAME_TOUCH = 0.1        # s: a plan press this close to a light press is that light's touch
 DEFAULT_COLOR = "#EADFB6"   # the ring of a light with no colour (white light, not connected)
@@ -164,12 +167,16 @@ class Lights:
         self.settings_for: int | None = None     # the light the settings page shows
         self.wheel = {"X": 0.0, "Y": 0.0}        # the colour wheel's drag point (from its centre)
         self.switch_pos: dict[str, float] = {}   # a switch with a finger on it → its knob's place
+        self.pan = 0.0                           # the plan's sideways offset (side panel open)
+        self.panned = False                      # the plan was panned since the finger went down
+        self.pan_start = 0.0                     # … from here
 
     def ready(self):
         """homy-hmi (re)started: watch the buttons, show the lights."""
         self.send("watch lights/add")
         self.send("watch lights/editPress")
         self.send("watch lights/floorplan/planPress")
+        self.send("watch lights/pan")
         self.send("watch lights/sidePanel/press")
         for name in ("toggle", "delete", "mode", "expand"):
             self.send(f"watch {PANEL}/{name}/press")
@@ -205,6 +212,8 @@ class Lights:
                 self._dragged(int(path.split("/")[3]), path[-1], value)
             elif path.startswith(LIST + "/") and path.endswith("/press"):
                 self._light_press(int(path.split("/")[3]), value)
+            elif path == "lights/pan":
+                self._pan(value)
             elif path == "lights/floorplan/planPress":
                 self._plan_press(value)
             elif path == "lights/sidePanel/press":
@@ -486,8 +495,20 @@ class Lights:
         now = time.monotonic()
         if value == 1:
             self.plan_down = now
-        elif value == 0 and self.light_down < self.plan_down - SAME_TOUCH:
-            self._clear_selection()
+            self.panned = False
+            self.pan_start = self.pan
+        elif value == 0 and self.light_down < self.plan_down - SAME_TOUCH and not self.panned:
+            self._clear_selection()                # (a pan's release is no tap)
+
+    def _pan(self, value: float):
+        """the plan was dragged sideways (the side panel is open): keep it in
+        range — the file shows it clamped, the drag point is brought back here"""
+        if abs(value - self.pan_start) > PAN_TAP:
+            self.panned = True
+        pan = max(-PAN_MAX, min(0.0, value))
+        if pan != value:
+            self.send(f"number lights/pan {pan}")
+        self.pan = pan
 
     def _set_selected(self, m: int, on: bool):
         if (m in self.selected) == on:
@@ -592,6 +613,11 @@ class Lights:
         self.send(f"number lights/edit {1 if self.edit else 0}")
         self.send(f"number lights/scroll {0 if self.edit or self.selected else 1}")
         self.send(f"number lights/panel {1 if self.selected else 0}")
+        pannable = bool(self.selected) and not self.edit   # editing drags lights, not the plan
+        self.send(f"number lights/panArea {1 if pannable else 0}")
+        if not self.selected and self.pan:        # the panel closed: the plan back in its place
+            self.pan = 0.0
+            self.send("number lights/pan 0")
         was, self.settings_for = self.settings_for, self._panel_light()
         if self.settings_for is not None and was is None:
             threading.Thread(target=self._refresh_ha_lights, daemon=True).start()   # the page opens: fresh list
