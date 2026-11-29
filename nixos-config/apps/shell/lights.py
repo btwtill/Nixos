@@ -464,8 +464,14 @@ class Lights:
                 for e, s in states.items():
                     until, target = self.expect.get(e, (0.0, {}))
                     if e in self.expect:
-                        if now < until and not self._arrived(s, target):
+                        arrived = self._arrived(s, target)
+                        if now < until and not arrived:
                             continue                  # an older state: the change is still on its way
+                        if not arrived:               # HA said ok, but the light didn't take it
+                            a = s.get("attributes", {}) or {}
+                            self.log(f"lights: {e} did not take {target} within {EXPECT:.0f} s: HA reports "
+                                     f"{s.get('state')}, brightness {a.get('brightness')}, mode {a.get('color_mode')}, "
+                                     f"hs {a.get('hs_color')}, kelvin {a.get('color_temp_kelvin')}")
                         del self.expect[e]
                     if e in self.final_values:        # a control is still being dragged
                         continue

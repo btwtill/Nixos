@@ -242,9 +242,16 @@ class LightSender:
                         held.setdefault(key, value)
                 continue
             started = self._last[entity_id] = time.monotonic()
-            ok = self._send(entity_id, p)
+            try:
+                ok = self._send(entity_id, p)
+            except Exception as e:              # never let one error end this light's thread for good
+                self._log(f"{entity_id}: sending failed ({e!r})")
+                ok = False
             if self._on_result:
-                self._on_result(entity_id, ok)
+                try:
+                    self._on_result(entity_id, ok)
+                except Exception as e:
+                    self._log(f"{entity_id}: on_result failed ({e!r})")
             if not ok:
                 continue                        # a failed call says nothing about the light's speed
             took = time.monotonic() - started
@@ -263,7 +270,7 @@ class LightSender:
             data = {"entity_id": entity_id}
             if fade is not None:
                 data["transition"] = fade
-            if not self._ha.call_service("light", "turn_off", data):
+            if not self._call(entity_id, "turn_off", data, p["final"]):
                 self._log(f"{entity_id}: Home Assistant refused or unreachable: turn_off {data}")
                 return False
             return True
@@ -277,7 +284,17 @@ class LightSender:
             data["hs_color"] = [round(hue % 360, 1), round(sat * 100, 1)]
         if "kelvin" in p:
             data["color_temp_kelvin"] = round(p["kelvin"])
-        if not self._ha.call_service("light", "turn_on", data):
+        if not self._call(entity_id, "turn_on", data, p["final"]):
             self._log(f"{entity_id}: Home Assistant refused or unreachable: turn_on {data}")
             return False
         return True
+
+    def _call(self, entity_id: str, service: str, data: dict, final: bool) -> bool:
+        """One command to Home Assistant, logged (what went out, how long HA took)."""
+        import time
+        started = time.monotonic()
+        ok = self._ha.call_service("light", service, data)
+        sent = {k: v for k, v in data.items() if k != "entity_id"}
+        self._log(f"{entity_id}: {service} {sent} {'final' if final else 'step'} "
+                  f"-> {'ok' if ok else 'FAILED'} in {(time.monotonic() - started) * 1000:.0f} ms")
+        return ok

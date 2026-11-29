@@ -198,6 +198,10 @@
       "shopping_list"
       "isal"
       "matter"
+      # Govee lights over the LAN (no cloud, no rate limit): "LAN Control" on
+      # in the Govee Home app per light, then HA → Settings → Devices & services
+      # → Add integration → "Govee lights local". Needs UDP 4002 open (below).
+      "govee_light_local"
     ];
 
     config = {
@@ -208,6 +212,9 @@
   # services.home-assistant.openFirewall no longer works (the port isn't
   # known at eval time), so open the default frontend port directly.
   networking.firewall.allowedTCPPorts = [ 8123 ];
+  # Govee lights local: HA asks on multicast 239.255.255.250:4001, the lights
+  # answer (and report their state) to this host's UDP port 4002.
+  networking.firewall.allowedUDPPorts = [ 4002 ];
 
   systemd.tmpfiles.rules = [
     "d /var/lib/matter-server 0750 root root -"
