@@ -14,15 +14,23 @@
   a light, touched in edit mode      selected, alone (no multi-selection while
                                      editing); dragging it still moves it
   the side panel in edit mode        the selected light's settings:
-                                       switch   on/off (as a tap on the light)
+                                       switch   the light's size on the plan:
+                                                on = large marker, off = small
                                        list     Home Assistant's lights: a tap
                                                 assigns that one to it (one per
                                                 light: it replaces the one
                                                 before), tapped again: none;
                                                 the list scrolls
                                        Delete   removes the light
-  the side panel                     slides in while any light is selected
-                                     (empty for now); the pages don't scroll
+  the side panel                     slides in while any light is selected; the
+                                     pages don't scroll. Not editing: the
+                                     control page for the selected lights:
+                                       ring     brightness
+                                       switch   (upright) colour wheel ↔ temperature
+                                       wheel    the hue: the knob's angle
+                                       ring     colour temperature (cold → warm)
+                                       button   (small, arrow) a bigger colour
+                                                popup: not built yet
 
 A light shows what its Home Assistant light is doing: `level` (brightness
 0-1, 0 = off) and `color`; the file fades both over 1.5 s. Until a light is
@@ -33,8 +41,9 @@ changes from elsewhere (the phone app, a switch) arrive through
 `show_ha_state`, which maps HA's state to level and colour.
 
 The lights are kept in ~/.config/homy/lights.json:
-  {"markers": [{"x": 375, "y": 176}, …]}
-x/y: the light's centre on the floorplan (750 × 353).
+  {"markers": [{"x": 375, "y": 176, "large": true}, …]}
+x/y: the light's centre on the floorplan (750 × 353); large: the marker's
+size (the settings switch; missing = small).
 
   homy-hmi → here   number lights/add 1|0|2                  the button: down, up, slid off
                     number lights/editPress 1|0|2            the gear
@@ -45,12 +54,20 @@ x/y: the light's centre on the floorplan (750 × 353).
                     number lights/sidePanel/toggle/press     settings: the switch
                     number lights/sidePanel/lights/2/press   settings: a Home Assistant light
                     number lights/sidePanel/delete/press     settings: Delete
+                    number lights/sidePanel/brightness/value 0.6       control: brightness ring
+                    number lights/sidePanel/wheel/dragX|dragY -40     control: the wheel's knob
+                    number lights/sidePanel/temperature/value 0.3      control: temperature ring
+                    number lights/sidePanel/mode/press       control: the upright switch
+                    number lights/sidePanel/expand/press     control: the small arrow button
   here → homy-hmi   list lights/floorplan/markers add PlacedLightInterface   one more light
                     number lights/floorplan/markers/3/x 245  its marker's top left
                     number lights/edit 1                     the gear highlighted
                     number lights/scroll 0                   the pages don't scroll
                     number lights/panel 1                    the side panel in (0: out)
-                    number lights/sidePanel/page 1           its page: 1 settings (0: none yet)
+                    number lights/sidePanel/page 1           its page: 0 none, 1 settings,
+                                                             2 control (wheel), 3 control (temperature)
+                    number lights/sidePanel/mode/on 1        control: the switch (1: temperature)
+                    color lights/sidePanel/wheel/color #FF8A1E   control: the knob's dot
                     number lights/sidePanel/toggle/on 1      the switch
                     list lights/sidePanel/lights add LightRowInterface   a row
                     string lights/sidePanel/lights/2/label Ceiling Light 02
@@ -60,12 +77,14 @@ x/y: the light's centre on the floorplan (750 × 353).
                     number lights/floorplan/markers/3/marker/level 0.5  brightness (0: off)
                     color lights/floorplan/markers/3/marker/color #FFD9A0   the ring's colour
                     number lights/floorplan/markers/3/marker/selected 1   the orange ring
+                    number lights/floorplan/markers/3/marker/isLarge 1    large marker (0: small)
 
 The lights are a list in the file (FloorPlan's `markers`, one PlacedLight per
 item), so there is no fixed number of them.
 """
 from __future__ import annotations
 
+import colorsys
 import json
 import math
 import threading
@@ -90,7 +109,31 @@ ICON_BULB, ICON_MOVE, ICON_NOT_CONNECTED = 0, 1, 2
 PANEL = "lights/sidePanel"
 ROWS = PANEL + "/lights"
 ROW = "LightRowInterface"       # the view model of one row (artboard LightRow)
-PAGE_NONE, PAGE_SETTINGS = 0, 1
+PAGE_NONE, PAGE_SETTINGS, PAGE_COLOR, PAGE_TEMPERATURE = 0, 1, 2, 3
+CONTROLS = (PANEL + "/brightness/value", PANEL + "/wheel/dragX", PANEL + "/wheel/dragY",
+            PANEL + "/temperature/value")
+WHEEL_KNOB = 60         # the knob's distance from the wheel's centre when a light's hue is shown
+HUE_AT_RIGHT = 300      # the wheel's hue at 3 o'clock; it grows clockwise (ColorWheel.png)
+# The temperature ring, start → end: cold → warm (the ring's coldColor/midColor/hotColor)
+KELVIN_COLD, KELVIN_WARM = 6500, 2200
+TEMPERATURE_COLORS = ((0x7E, 0xC4, 0xF8), (0xF4, 0xEE, 0xE6), (0xFF, 0x84, 0x18))
+
+
+def _clamp(v: float) -> float:
+    return max(0.0, min(1.0, v))
+
+
+def _hue_hex(hue: float) -> str:
+    """a fully saturated colour of that hue (0-360), as #RRGGBB"""
+    r, g, b = colorsys.hsv_to_rgb((hue % 360) / 360, 1.0, 1.0)
+    return "#{:02X}{:02X}{:02X}".format(round(r * 255), round(g * 255), round(b * 255))
+
+
+def _temperature_hex(t: float) -> str:
+    """the temperature ring's colour at t (0 cold … 1 warm), as #RRGGBB"""
+    (a, b), f = ((TEMPERATURE_COLORS[0], TEMPERATURE_COLORS[1]), t * 2) if t < 0.5 else \
+                ((TEMPERATURE_COLORS[1], TEMPERATURE_COLORS[2]), t * 2 - 1)
+    return "#{:02X}{:02X}{:02X}".format(*(round(x + (y - x) * f) for x, y in zip(a, b)))
 
 
 class Lights:
@@ -115,6 +158,7 @@ class Lights:
         self.ha_error = ""                       # why the list is empty, if it is
         self.rows_shown: tuple | None = None     # what the list rows show now
         self.settings_for: int | None = None     # the light the settings page shows
+        self.wheel = {"X": 0.0, "Y": 0.0}        # the colour wheel's drag point (from its centre)
 
     def ready(self):
         """homy-hmi (re)started: watch the buttons, show the lights."""
@@ -122,8 +166,10 @@ class Lights:
         self.send("watch lights/editPress")
         self.send("watch lights/floorplan/planPress")
         self.send("watch lights/sidePanel/press")
-        for name in ("toggle", "delete"):
+        for name in ("toggle", "delete", "mode", "expand"):
             self.send(f"watch {PANEL}/{name}/press")
+        for path in CONTROLS:
+            self.send(f"watch {path}")
         self.rows_shown = None
         with self.lock:
             self._show_edit()
@@ -160,7 +206,7 @@ class Lights:
             elif path == f"{PANEL}/toggle/press":
                 m = self._panel_light()
                 if self._tapped(path, value) and m is not None:
-                    self._toggle_level(m)
+                    self._toggle_large(m)
             elif path == f"{PANEL}/delete/press":
                 m = self._panel_light()
                 if self._tapped(path, value) and m is not None:
@@ -168,6 +214,19 @@ class Lights:
             elif path.startswith(ROWS + "/") and path.endswith("/press"):
                 if self._tapped(path, value):
                     self._toggle_entity(int(path.split("/")[3]))
+            elif path == f"{PANEL}/mode/press":
+                if self._tapped(path, value):
+                    self._toggle_mode()
+            elif path == f"{PANEL}/expand/press":
+                if self._tapped(path, value):
+                    self.log("lights: colour popup (not built yet)")
+            elif path == f"{PANEL}/brightness/value":
+                self._set_brightness(value)
+            elif path in (f"{PANEL}/wheel/dragX", f"{PANEL}/wheel/dragY"):
+                self.wheel[path[-1]] = value
+                self._wheel_moved()
+            elif path == f"{PANEL}/temperature/value":
+                self._set_temperature(value)
             else:
                 return False
         return True
@@ -206,6 +265,94 @@ class Lights:
         self._show_state(m)
         self._save()
 
+    def _toggle_large(self, m: int):
+        """the settings switch: the light's marker large or small"""
+        mk = self.markers[m]
+        mk["large"] = not mk.get("large", False)
+        self._show_size(m)
+        self._save()
+
+    def _show_size(self, m: int):
+        large = self.markers[m].get("large", False)
+        self.send(f"number {LIST}/{m}/marker/isLarge {1 if large else 0}")
+        if m == self._panel_light():              # the settings page's switch follows it
+            self.send(f"number {PANEL}/toggle/on {1 if large else 0}")
+
+    # ── the side panel's control page (lights selected, not editing) ─────────
+    # Brightness ring, and per light either the colour wheel (mode "color") or
+    # the temperature ring (mode "temperature"), switched by the upright switch.
+    # It shows the first selected light; a change goes to all selected lights.
+    # Not connected to Home Assistant yet: the lights' look on the plan only.
+
+    def _control_lights(self) -> list[int]:
+        return [] if self.edit else sorted(self.selected)
+
+    def _show_control(self):
+        lights = self._control_lights()
+        mk = self.markers[lights[0]]
+        temperature = mk.get("mode") == "temperature"
+        self.send(f"number {PANEL}/page {PAGE_TEMPERATURE if temperature else PAGE_COLOR}")
+        self.send(f"number {PANEL}/mode/on {1 if temperature else 0}")
+        self.send(f"number {PANEL}/brightness/value {round(mk.get('level', 0.0), 3)}")
+        if "kelvin" in mk:
+            t = (KELVIN_COLD - mk["kelvin"]) / (KELVIN_COLD - KELVIN_WARM)
+            self.send(f"number {PANEL}/temperature/value {round(t, 3)}")
+        hue = mk.get("hue")
+        if hue is None:                           # no colour picked yet: the knob in the middle
+            x = y = 0.0
+        else:
+            a = math.radians(hue - HUE_AT_RIGHT)
+            x, y = WHEEL_KNOB * math.cos(a), WHEEL_KNOB * math.sin(a)
+        self.wheel = {"X": x, "Y": y}
+        self.send(f"number {PANEL}/wheel/dragX {x:.1f}")
+        self.send(f"number {PANEL}/wheel/dragY {y:.1f}")
+        self.send(f"color {PANEL}/wheel/color {_hue_hex(hue) if hue is not None else mk.get('color') or DEFAULT_COLOR}")
+
+    def _toggle_mode(self):
+        lights = self._control_lights()
+        if not lights:
+            return
+        mode = "color" if self.markers[lights[0]].get("mode") == "temperature" else "temperature"
+        for m in lights:
+            self.markers[m]["mode"] = mode
+        self._show_control()
+        self._save()
+
+    def _set_brightness(self, value: float):
+        for m in self._control_lights():
+            self.markers[m]["level"] = _clamp(value)
+            self._show_state(m)
+        self._save_soon()
+
+    def _wheel_moved(self):
+        """the colour wheel's knob was dragged: its angle is the hue"""
+        x, y = self.wheel["X"], self.wheel["Y"]
+        if math.hypot(x, y) < 4:                  # the very middle has no hue
+            return
+        hue = (math.degrees(math.atan2(y, x)) + HUE_AT_RIGHT) % 360
+        color = _hue_hex(hue)
+        self.send(f"color {PANEL}/wheel/color {color}")
+        for m in self._control_lights():
+            self.markers[m].update(hue=round(hue, 1), color=color)
+            self._show_state(m)
+        self._save_soon()
+
+    def _set_temperature(self, value: float):
+        t = _clamp(value)
+        color = _temperature_hex(t)
+        for m in self._control_lights():
+            self.markers[m].update(kelvin=round(KELVIN_COLD - t * (KELVIN_COLD - KELVIN_WARM)), color=color)
+            self._show_state(m)
+        self._save_soon()
+
+    def _save_soon(self):
+        """save once the controls rest (they report every frame while dragged)"""
+        if self.save_timer:
+            self.save_timer.cancel()
+        self.save_timer = threading.Timer(SAVE_AFTER, self._save_locked)
+        self.save_timer.daemon = True
+        self.save_timer.start()
+
     # ── the side panel's settings page ───────────────────────────────────────
     def _panel_light(self) -> int | None:
         """the light the settings page is about: the one selected in edit mode"""
@@ -215,10 +362,14 @@ class Lights:
 
     def _show_settings(self):
         m = self._panel_light()
-        self.send(f"number {PANEL}/page {PAGE_SETTINGS if m is not None else PAGE_NONE}")
         if m is None:
+            if self._control_lights():
+                self._show_control()
+            else:
+                self.send(f"number {PANEL}/page {PAGE_NONE}")
             return
-        self.send(f"number {PANEL}/toggle/on {1 if self.markers[m].get('level', 0) > 0 else 0}")
+        self.send(f"number {PANEL}/page {PAGE_SETTINGS}")
+        self.send(f"number {PANEL}/toggle/on {1 if self.markers[m].get('large', False) else 0}")
         mine = set(self.markers[m].get("entities", []))
         rows = [(l["name"], l["entity_id"] in mine) for l in self.ha_lights] or [(self.ha_error or "Loading …", False)]
         shown = tuple(name for name, _ in rows)
@@ -299,8 +450,6 @@ class Lights:
         mk = self.markers[m]
         self.send(f"number {LIST}/{m}/marker/level {round(mk.get('level', 0.0), 3)}")
         self.send(f"color {LIST}/{m}/marker/color {mk.get('color') or DEFAULT_COLOR}")
-        if m == self._panel_light():              # the settings page's switch follows it
-            self.send(f"number {PANEL}/toggle/on {1 if mk.get('level', 0) > 0 else 0}")
 
     def show_ha_state(self, m: int, state: dict):
         """a Home Assistant light state (from /api/states or a state_changed
@@ -377,6 +526,7 @@ class Lights:
         self._show(m)
         self._show_edit_item(m)
         self._show_state(m)
+        self._show_size(m)
         if m in self.selected:
             self.send(f"number {LIST}/{m}/marker/selected 1")
 
