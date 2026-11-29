@@ -255,7 +255,8 @@ class LightSender:
             data = {"entity_id": entity_id}
             if fade is not None:
                 data["transition"] = fade
-            self._ha.call_service("light", "turn_off", data)
+            if not self._ha.call_service("light", "turn_off", data):
+                self._log(f"{entity_id}: Home Assistant refused or unreachable: turn_off {data}")
             return
         data: dict = {"entity_id": entity_id}
         if fade is not None:
@@ -267,4 +268,5 @@ class LightSender:
             data["hs_color"] = [round(hue % 360, 1), round(sat * 100, 1)]
         if "kelvin" in p:
             data["color_temp_kelvin"] = round(p["kelvin"])
-        self._ha.call_service("light", "turn_on", data)
+        if not self._ha.call_service("light", "turn_on", data):
+            self._log(f"{entity_id}: Home Assistant refused or unreachable: turn_on {data}")

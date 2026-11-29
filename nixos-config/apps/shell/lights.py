@@ -44,12 +44,13 @@ file below). Connected, both directions:
   here → HA   a tap (on/off, back to the brightness it had), the brightness
               ring, the wheel (hue, full saturation), the temperature ring
               (colour_temp_kelvin) go out through LightSender (light_client):
-              steps while dragging, paced per light, and the final value once
-              the control rests (REST)
-  HA → here   all states every POLL seconds (/api/states, one request): level,
-              colour, and wheel/temperature from HA's colour mode. A light
-              changed here is left alone for QUIET seconds, so HA's lagging
-              state doesn't pull the controls back.
+              steps while dragging, paced per light, and the final value when
+              the finger lifts off the panel (sidePanel/press 0)
+  HA → here   the connected lights' states every POLL seconds: level, colour,
+              and wheel/temperature from HA's colour mode. After a change from
+              here, a light's states are ignored until they show that change
+              (at most EXPECT s), so HA's lagging state doesn't pull the light
+              and the controls back.
 Lights that can't follow a drag smoothly can be listed in secrets.json:
   "lights_final_only": ["light.wohnzimmer_decke"]   (only the final value)
 
@@ -125,8 +126,10 @@ PAN_MAX = 287           # px the plan can move left with the side panel open: it
                         # edge clear of the panel (the file clamps the same, "Plan pan")
 PAN_TAP = 8             # px: a plan touch that moved less is still a tap
 POLL = 2.0              # s: Home Assistant's light states are fetched this often
-QUIET = 3.0             # s: after a change from here, HA's (lagging) state of that light is ignored
-REST = 0.4              # s: a control resting this long sends its final value
+EXPECT = 10.0           # s: after a change from here, HA's states of that light are ignored
+                        # until they show it (a slow light), at most this long
+REST = 1.5              # s: the final value of a drag whose release wasn't seen
+RELEASED = 0.05         # s: the final value after the finger lifted (its last report first)
 HOLD = 0.5              # s: a light held this long is selected instead of switched
 SAME_TOUCH = 0.1        # s: a plan press this close to a light press is that light's touch
 DEFAULT_COLOR = "#EADFB6"   # the ring of a light with no colour (white light, not connected)
@@ -168,7 +171,9 @@ class Lights:
         self.markers: list[dict] = self._load()
         self.pressed: set[str] = set()           # buttons with a finger down on them
         self.edit = False
-        self.save_timer: threading.Timer | None = None
+        self.wake = threading.Condition(self.lock)    # the jobs thread (_run_jobs)
+        self.due: dict[str, float] = {}               # job → when it runs
+        self.jobs = {"save": self._save, "final": self._send_final, "wheel": self._wheel_moved}
         self.selected: set[int] = set()
         self.hold_timer: threading.Timer | None = None
         self.held = False                        # the current touch selected its light
@@ -181,10 +186,10 @@ class Lights:
         self.ha = HAClient(secrets.get("ha_url", "http://localhost:8123"), secrets.get("ha_token", ""))
         self.sender = LightSender(self.ha, final_only=secrets.get("lights_final_only", []),
                                   log=lambda msg: log(f"lights: {msg}"))
-        self.quiet_until: dict[str, float] = {}  # HA light → its state is ignored until then
-        self.final_values: dict[str, dict] = {}  # HA light → what goes out once the control rests
-        self.final_timer: threading.Timer | None = None
-        self.polling = False
+        self.expect: dict[str, tuple[float, dict]] = {}   # HA light → (until, what was sent to it)
+        self.final_values: dict[str, dict] = {}  # HA light → what goes out when the finger lifts
+        self.touching = False                    # a finger is on the side panel (its controls)
+        self.started = False
         self.ha_lights: list[dict] = []          # Home Assistant's lights: {"entity_id", "name"}
         self.ha_error = ""                       # why the list is empty, if it is
         self.rows_shown: tuple | None = None     # what the list rows show now
@@ -215,8 +220,9 @@ class Lights:
             self.send(f"list {LIST} clear")
             for m in range(len(self.markers)):
                 self._add_item(m)
-            if not self.polling:
-                self.polling = True
+            if not self.started:
+                self.started = True
+                threading.Thread(target=self._run_jobs, daemon=True).start()
                 threading.Thread(target=self._poll_ha, daemon=True).start()
 
     def on_number(self, path: str, value: float) -> bool:
@@ -250,6 +256,13 @@ class Lights:
             elif path == "lights/sidePanel/press":
                 if value == 1:                   # the plan underneath reports it too: not a plan tap
                     self.light_down = time.monotonic()
+                    self.touching = True
+                elif value == 0:                 # the finger lifted: the controls' final values
+                    self.touching = False
+                    self._run_now("wheel")
+                    if self.final_values:        # (a control's last value may come right after this)
+                        self._later("final", RELEASED)
+                # 2: slid off the panel, still dragging (a ring pulled outwards): REST decides
             elif path == f"{PANEL}/toggle/press":
                 large = self._switch_state("toggle")
                 new = None if large is None else self._switch("toggle", value, large)
@@ -275,8 +288,8 @@ class Lights:
             elif path == f"{PANEL}/brightness/value":
                 self._set_brightness(value)
             elif path in (f"{PANEL}/wheel/dragX", f"{PANEL}/wheel/dragY"):
-                self.wheel[path[-1]] = value
-                self._wheel_moved()
+                self.wheel[path[-1]] = value     # X and Y come as two reports: one hue from both
+                self._later("wheel", 0.015)
             elif path == f"{PANEL}/temperature/value":
                 self._set_temperature(value)
             else:
@@ -340,13 +353,13 @@ class Lights:
 
     def _to_ha(self, lights: list[int], final: bool = False, **values):
         """values (brightness 0-1, hs (hue, saturation 0-1), kelvin) → the HA
-        lights of these lights. A step (final=False) is followed by the final
-        value once the controls rest REST seconds."""
-        now = time.monotonic()
+        lights of these lights. A step (final=False, a control being dragged)
+        is followed by the final value when the finger lifts off the panel
+        (or, if that isn't seen, once the controls rest REST seconds)."""
         for m in lights:
             for e in self.markers[m].get("entities", []):
                 self.sender.update(e, final=final, **values)
-                self.quiet_until[e] = now + QUIET
+                self._expect(e, values)
                 if final:
                     self.final_values.pop(e, None)
                     continue
@@ -357,20 +370,52 @@ class Lights:
                     p.pop("hs", None)
                 p.update(values)
         if not final and self.final_values:
-            if self.final_timer:
-                self.final_timer.cancel()
-            self.final_timer = threading.Timer(REST, self._send_final)
-            self.final_timer.daemon = True
-            self.final_timer.start()
+            self._later("final", REST if self.touching else RELEASED)
 
     def _send_final(self):
-        with self.lock:
-            self.final_timer = None
-            values, self.final_values = self.final_values, {}
-            now = time.monotonic()
-            for e, v in values.items():
-                self.sender.update(e, final=True, **v)
-                self.quiet_until[e] = now + QUIET
+        values, self.final_values = self.final_values, {}
+        for e, v in values.items():
+            self.sender.update(e, final=True, **v)
+            self._expect(e, v)
+
+    def _expect(self, e: str, values: dict):
+        """what HA should report for e once the change arrived: until then (at
+        most EXPECT seconds) its reports are older states and are ignored —
+        they would pull the light and the controls back"""
+        _, target = self.expect.get(e, (0.0, {}))
+        target = dict(target)
+        if "brightness" in values:
+            target["level"] = values["brightness"]
+        if "hs" in values:
+            target.pop("kelvin", None)
+            target["hue"] = values["hs"][0]
+        if "kelvin" in values:
+            target.pop("hue", None)
+            target["kelvin"] = values["kelvin"]
+        self.expect[e] = (time.monotonic() + EXPECT, target)
+
+    @staticmethod
+    def _arrived(state: dict, target: dict) -> bool:
+        """whether HA's state shows the change that was sent"""
+        attrs = state.get("attributes", {}) or {}
+        on = state.get("state") == "on"
+        if "level" in target:
+            if (target["level"] > 0) != on:
+                return False
+            b = attrs.get("brightness")
+            if on and b is not None and abs(b / 255 - target["level"]) > 0.03:
+                return False
+        if not on:
+            return "level" in target           # off: no colour to compare
+        if "hue" in target:
+            hs = attrs.get("hs_color")
+            if not hs or abs((float(hs[0]) - target["hue"] + 180) % 360 - 180) > 6:
+                return False
+        if "kelvin" in target:
+            k = attrs.get("color_temp_kelvin")
+            if not k or abs(float(k) - target["kelvin"]) > 150:
+                return False
+        return True
 
     def _turned_on(self, m: int) -> dict:
         """a colour picked for a light that is off turns it on (as HA does):
@@ -382,17 +427,30 @@ class Lights:
         return {"brightness": mk["level"]}
 
     def _poll_ha(self):
-        """Home Assistant's light states → the lights connected to them (in the background)"""
+        """Home Assistant's light states → the lights connected to them (in the
+        background). Only the connected lights, one small request each: all of
+        /api/states (every entity) every POLL s costs a Pi and HA too much."""
         while True:
-            states = self.ha.get_states()
-            if states is not None:
-                by_id = {s.get("entity_id"): s for s in states if isinstance(s, dict)}
-                now = time.monotonic()
-                with self.lock:
+            with self.lock:
+                wanted = {mk["entities"][0] for mk in self.markers if mk.get("entities")}
+            states = {}
+            for e in wanted:
+                s = self.ha.get_state(e)
+                if isinstance(s, dict):
+                    states[e] = s
+            now = time.monotonic()
+            with self.lock:
+                for e, s in states.items():
+                    until, target = self.expect.get(e, (0.0, {}))
+                    if e in self.expect:
+                        if now < until and not self._arrived(s, target):
+                            continue                  # an older state: the change is still on its way
+                        del self.expect[e]
+                    if e in self.final_values:        # a control is still being dragged
+                        continue
                     for m, mk in enumerate(self.markers):
-                        entities = mk.get("entities") or []
-                        if entities and entities[0] in by_id and now >= self.quiet_until.get(entities[0], 0):
-                            self._show_ha_state(m, by_id[entities[0]])
+                        if (mk.get("entities") or [None])[0] == e:
+                            self._show_ha_state(m, s)
             time.sleep(POLL)
 
     def _show_ha_state(self, m: int, state: dict):
@@ -574,11 +632,32 @@ class Lights:
 
     def _save_soon(self):
         """save once the controls rest (they report every frame while dragged)"""
-        if self.save_timer:
-            self.save_timer.cancel()
-        self.save_timer = threading.Timer(SAVE_AFTER, self._save_locked)
-        self.save_timer.daemon = True
-        self.save_timer.start()
+        self._later("save", SAVE_AFTER)
+
+    # ── jobs for later: one thread for all of them ───────────────────────────
+    # (a threading.Timer per report would start a thread per frame while dragging)
+
+    def _later(self, job: str, delay: float):
+        """run job ("save", "final", "wheel") in delay seconds; again: from now"""
+        self.due[job] = time.monotonic() + delay
+        self.wake.notify()
+
+    def _run_now(self, job: str):
+        if self.due.pop(job, None) is not None:
+            self.jobs[job]()
+
+    def _run_jobs(self):
+        with self.lock:
+            while True:
+                now = time.monotonic()
+                for job in [j for j, t in self.due.items() if t <= now]:
+                    del self.due[job]
+                    try:
+                        self.jobs[job]()
+                    except Exception as e:            # one bad job must not stop the others
+                        self.log(f"lights: {job} failed ({e!r})")
+                nxt = min(self.due.values(), default=None)
+                self.wake.wait(None if nxt is None else max(0.0, nxt - time.monotonic()))
 
     # ── the side panel's settings page ───────────────────────────────────────
     def _panel_light(self) -> int | None:
@@ -732,15 +811,7 @@ class Lights:
         if top_left != value:                     # dragged off the plan: back to the edge
             self.send(f"number {LIST}/{m}/{axis} {top_left}")
         self.markers[m][axis] = top_left + SIZE / 2
-        if self.save_timer:
-            self.save_timer.cancel()
-        self.save_timer = threading.Timer(SAVE_AFTER, self._save_locked)
-        self.save_timer.daemon = True
-        self.save_timer.start()
-
-    def _save_locked(self):
-        with self.lock:
-            self._save()
+        self._later("save", SAVE_AFTER)
 
     def _add_item(self, m: int):
         """one more item in the file's list, for light m"""
