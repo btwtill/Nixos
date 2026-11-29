@@ -58,6 +58,9 @@ size (the settings switch; missing = small).
                     number lights/sidePanel/wheel/dragX|dragY -40     control: the wheel's knob
                     number lights/sidePanel/temperature/value 0.3      control: temperature ring
                     number lights/sidePanel/mode/press       control: the upright switch
+                    number lights/sidePanel/toggle/on 0.4    a switch's knob while it is slid
+                                                             (also mode/on); tapped or slid,
+                                                             the state is decided on release
                     number lights/sidePanel/expand/press     control: the small arrow button
   here → homy-hmi   list lights/floorplan/markers add PlacedLightInterface   one more light
                     number lights/floorplan/markers/3/x 245  its marker's top left
@@ -102,6 +105,7 @@ SIZE = 100              # the LightMarker artboard
 PLAN_W, PLAN_H = 750, 353
 SPACING = 110           # new lights are placed at least this far apart
 SAVE_AFTER = 1.0        # s: a dragged light is saved once it rests this long
+SLID = 0.25             # a switch's knob moved this far (of its way): slid, not tapped
 HOLD = 0.5              # s: a light held this long is selected instead of switched
 SAME_TOUCH = 0.1        # s: a plan press this close to a light press is that light's touch
 DEFAULT_COLOR = "#EADFB6"   # the ring of a light with no colour (white light, not connected)
@@ -159,6 +163,7 @@ class Lights:
         self.rows_shown: tuple | None = None     # what the list rows show now
         self.settings_for: int | None = None     # the light the settings page shows
         self.wheel = {"X": 0.0, "Y": 0.0}        # the colour wheel's drag point (from its centre)
+        self.switch_pos: dict[str, float] = {}   # a switch with a finger on it → its knob's place
 
     def ready(self):
         """homy-hmi (re)started: watch the buttons, show the lights."""
@@ -170,6 +175,8 @@ class Lights:
             self.send(f"watch {PANEL}/{name}/press")
         for path in CONTROLS:
             self.send(f"watch {path}")
+        for name in ("toggle", "mode"):
+            self.send(f"watch {PANEL}/{name}/on")   # the knob, while it slides
         self.rows_shown = None
         with self.lock:
             self._show_edit()
@@ -204,9 +211,12 @@ class Lights:
                 if value == 1:                   # the plan underneath reports it too: not a plan tap
                     self.light_down = time.monotonic()
             elif path == f"{PANEL}/toggle/press":
-                m = self._panel_light()
-                if self._tapped(path, value) and m is not None:
-                    self._toggle_large(m)
+                large = self._switch_state("toggle")
+                new = None if large is None else self._switch("toggle", value, large)
+                if new is not None and new != large:
+                    self._toggle_large(self._panel_light())
+            elif path in (f"{PANEL}/toggle/on", f"{PANEL}/mode/on"):
+                self._switch_moved(path.split("/")[2], value)
             elif path == f"{PANEL}/delete/press":
                 m = self._panel_light()
                 if self._tapped(path, value) and m is not None:
@@ -215,7 +225,9 @@ class Lights:
                 if self._tapped(path, value):
                     self._toggle_entity(int(path.split("/")[3]))
             elif path == f"{PANEL}/mode/press":
-                if self._tapped(path, value):
+                temperature = self._switch_state("mode")
+                new = None if temperature is None else self._switch("mode", value, temperature)
+                if new is not None and new != temperature:
                     self._toggle_mode()
             elif path == f"{PANEL}/expand/press":
                 if self._tapped(path, value):
@@ -271,6 +283,48 @@ class Lights:
         mk["large"] = not mk.get("large", False)
         self._show_size(m)
         self._save()
+
+    # ── the side panel's switches: tapped or slid ────────────────────────────
+    # The file moves a switch's knob with the finger while it slides and writes
+    # the knob's place to `on` (0 … 1); the state is decided here, on release.
+
+    def _switch_state(self, name: str) -> bool | None:
+        """what the switch shows now (None: its page isn't shown)"""
+        if name == "toggle":
+            m = self._panel_light()
+            return None if m is None else self.markers[m].get("large", False)
+        lights = self._control_lights()
+        return None if not lights else self.markers[lights[0]].get("mode") == "temperature"
+
+    def _switch(self, name: str, value: float, state: bool) -> bool | None:
+        """the switch's press: 1 down, 0 up, 2 slid off. Returns the new state
+        once the finger is gone (None before): slid, the side the knob was let
+        go on; tapped, the other side. The knob is put back on its side."""
+        path = f"{PANEL}/{name}/press"
+        if value == 1:
+            self.pressed.add(path)
+            self.switch_pos[name] = float(state)
+            return None
+        was_down = path in self.pressed
+        self.pressed.discard(path)
+        pos = self.switch_pos.pop(name, float(state))
+        if abs(pos - float(state)) > SLID:
+            new = pos >= 0.5
+        elif was_down and value == 0:
+            new = not state
+        else:
+            new = state
+        self.send(f"number {PANEL}/{name}/on {1 if new else 0}")
+        return new
+
+    def _switch_moved(self, name: str, value: float):
+        """a switch's knob moved with the finger (it reports where, 0 … 1)"""
+        if name in self.switch_pos:
+            self.switch_pos[name] = value
+            return
+        state = self._switch_state(name)          # moved after the finger was gone: back to its side
+        if state is not None and value != float(state):
+            self.send(f"number {PANEL}/{name}/on {1 if state else 0}")
 
     def _show_size(self, m: int):
         large = self.markers[m].get("large", False)
