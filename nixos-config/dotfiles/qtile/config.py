@@ -347,6 +347,17 @@ def notify_hmi():
 
     threading.Thread(target=send, daemon=True).start()
 
+@hook.subscribe.screens_reconfigured
+def refit_hmi():
+    """The screen changed size (the VM switching to 1024x600 after login, a
+    SPICE resize): the pinned HMI covers the whole screen again. homy-hmi lays
+    its artboard out anew when its window size changes."""
+    screen = qtile.screens[0]
+    for win in list(qtile.windows_map.values()):
+        if getattr(win, "name", None) == HMI_TITLE and hasattr(win, "place"):
+            win.place(screen.x, screen.y, screen.width, screen.height, 0, None)
+            logger.warning("homy: HMI refitted to %dx%d", screen.width, screen.height)
+
 @hook.subscribe.client_new
 def assign_startup_group(client):
     if client.name == HMI_TITLE:
