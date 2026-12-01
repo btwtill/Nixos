@@ -127,6 +127,7 @@
     (pkgs.callPackage ../../apps/hmi {})       # homy-hmi: Rive's native renderer (OpenGL ES)
     (pkgs.callPackage ../../apps/shell {})     # homy-shell: drives homy-hmi (homy-neo-hmi, the whole screen)
     xsetroot
+    xrandr                                    # autostart.sh: the screen at the panel's 1024x600
     (pkgs.callPackage ../../apps/screenshot {})
     (pkgs.callPackage ../../apps/system {
       hostLabel = "UTM VM";
