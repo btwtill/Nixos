@@ -31,6 +31,7 @@ from pathlib import Path
 
 from home import Home
 from lights import Lights
+from power import Power
 
 UI = Path(os.environ.get("HOMY_UI_DIR", "/run/current-system/sw/share/homy/ui"))
 HMI = os.environ.get("HOMY_HMI", "homy-hmi")
@@ -43,7 +44,7 @@ RIV, ARTBOARD, TITLE = "homy-neo-hmi", "HMI", "Homy HMI"
 
 # Navigation per bar: activeIndex (button position) → what a tap does.
 #   group name  switch to that Qtile group (the button stays highlighted there)
-#   "power"     systemctl poweroff (sidebar button 4, like the old Shutdown button)
+#   "power"     the power popup: slide to power off, or sleep (sidebar button 4; power.py)
 NAV = {
     "sidebar":   {0: "1", 1: "2", 2: "3", 3: "4", 4: "power"},
     "topbar":    {0: "5", 1: "9", 2: "8"},        # terminal, app menu, Wi-Fi
@@ -81,10 +82,7 @@ def active_index(bar: str, group: str) -> int:
 def navigate(bar: str, index: int):
     """A button on a bar was tapped."""
     action = NAV[bar].get(index)
-    if action == "power":
-        log("power button → systemctl poweroff")
-        subprocess.run(["systemctl", "poweroff"])
-    elif action:
+    if action:
         subprocess.run(["qtile", "cmd-obj", "-o", "group", action, "-f", "toscreen"], capture_output=True)
     elif index >= 0:
         log(f"no action for {bar} button {index}")
@@ -101,6 +99,7 @@ class Hmi:
         self.theme: dict[str, str] = {}
         self.home = Home(self.send, log)
         self.lights = Lights(self.send, log)
+        self.power = Power(self.send, log, self._unhighlight_power)
 
     def start(self):
         self.home.start()
@@ -115,6 +114,11 @@ class Hmi:
                     self.proc.stdin.flush()
                 except OSError:
                     pass
+
+    def _unhighlight_power(self):
+        """The power popup closed: the sidebar highlights the shown group's button again."""
+        self.index["sidebar"] = active_index("sidebar", self.group)
+        self.send(f"number sidebar/activeIndex {self.index['sidebar']}")
 
     def show_group(self, group: str):
         """Qtile switched groups: highlight the matching button on every bar."""
@@ -169,6 +173,7 @@ class Hmi:
             self.send(f"string bottombar/time {time.strftime('%H:%M')}")
             self.home.ready()
             self.lights.ready()
+            self.power.ready()
             if FLOORPLAN.is_file():
                 self.send(f"image lights/floorplan/image {FLOORPLAN}")
             return
@@ -178,10 +183,15 @@ class Hmi:
             index = int(float(value))
             if index != self.index[bar]:
                 self.index[bar] = index
-                threading.Thread(target=navigate, args=(bar, index), daemon=True).start()
+                if NAV[bar].get(index) == "power":
+                    self.power.open()
+                else:
+                    threading.Thread(target=navigate, args=(bar, index), daemon=True).start()
         elif kind == "number" and self.home.on_number(path, float(value)):
             pass
         elif kind == "number" and self.lights.on_number(path, float(value)):
+            pass
+        elif kind == "number" and self.power.on_number(path, float(value)):
             pass
         else:
             log(line)

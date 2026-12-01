@@ -7,7 +7,7 @@
 # the theme service. Plain Python, no Qt. See main.py.
 pkgs.stdenv.mkDerivation {
   pname   = "homy-shell";
-  version = "0.7.0";
+  version = "0.8.0";
 
   src = ./.;
 
@@ -15,6 +15,7 @@ pkgs.stdenv.mkDerivation {
     install -Dm644 main.py $out/lib/homy-shell/main.py
     install -Dm644 home.py $out/lib/homy-shell/home.py
     install -Dm644 lights.py $out/lib/homy-shell/lights.py
+    install -Dm644 power.py $out/lib/homy-shell/power.py
     # shared with the PyQt apps: Home Assistant client, AirPlay remote (both stdlib only)
     install -Dm644 ${../home/ha_client.py} $out/lib/homy-shell/ha_client.py
     install -Dm644 ${../common/airplay.py} $out/lib/homy-shell/airplay.py
@@ -25,6 +26,7 @@ pkgs.stdenv.mkDerivation {
     #!/bin/sh
     export HOMY_UI_DIR="${ui}/share/homy/ui"
     export HOMY_HMI="${hmi}/bin/homy-hmi"
+    export HOMY_XSET="${pkgs.xset}/bin/xset"     # the power popup's sleep: display off
     exec ${pkgs.python3}/bin/python3 $out/lib/homy-shell/main.py "\$@"
     EOF
     chmod +x $out/bin/homy-shell
