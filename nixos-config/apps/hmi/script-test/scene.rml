@@ -1,0 +1,22 @@
+<Rive version="1" kind="fragment">
+    <ScriptAsset file="Glow.luau" name="Glow" id="0:80"/>
+    <Artboard defaultStateMachineId="0:7" width="400" height="400" styleId="0:5" name="Test" id="0:2">
+        <LayoutComponentStyle name="Artboard Style" id="0:5"/>
+        <LayoutComponent width="400" height="400" styleId="0:11" name="Root" id="0:10">
+            <LayoutComponentStyle layoutWidthScaleType="fill" layoutHeightScaleType="fill" widthUnitsValue="auto" heightUnitsValue="auto" name="Style" id="0:11"/>
+            <ScriptedLayout scriptAssetId="0:80" name="Glow" id="0:12"/>
+        </LayoutComponent>
+        <Shape x="200" y="200" name="Background" id="0:20">
+            <Rectangle width="400" height="400" id="0:21"/>
+            <Fill id="0:22"><SolidColor colorValue="FF1E1E1E" id="0:23"/></Fill>
+        </Shape>
+        <LinearAnimation name="Idle" id="0:6"/>
+        <StateMachine name="State Machine 1" id="0:7">
+            <StateMachineLayer name="Layer 1" id="0:8">
+                <EntryState id="0:9"><StateTransition stateToId="0:13" id="0:14"/></EntryState>
+                <AnimationState animationId="0:6" id="0:13"/>
+                <AnyState id="0:15"/><ExitState id="0:16"/>
+            </StateMachineLayer>
+        </StateMachine>
+    </Artboard>
+</Rive>
