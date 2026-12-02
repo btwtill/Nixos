@@ -14,9 +14,9 @@ next to the lights, which it refers to by their id.
                                                 name, the keyboard's hide key goes back
                                        Delete   held until its fill is full (DELETE_HOLD)
                                      a tap beside the card closes it
-  Add (+)                            a new scene from the selected lights, or
+  page 1's + (last button)           a new scene from the selected lights, or
                                      from all lights when none is selected
-  All off (power)                    every light off
+  page 1's power (first button)      every light off
 
 A page swipe that starts on a scene is neither a tap nor a hold: the pages'
 scroll offset (lights/pagesX) is watched and a press that moved it is ignored.
@@ -32,6 +32,8 @@ homy-hmi, what the shell watches and sends:
           number lights/scenes/2/active 1                     its lights show it
           number lights/scenePopup/open 1, tileX/tileY, cardX/cardY
           number lights/scenes/2/dimmed 1                     faded while another one's popup is open
+                                                              (2: hidden, its own popup's copy is over it)
+          color lights/flyA|flyB #hex, number lights/fly 1    a new scene flies off page 1's +
           number lights/scenePopup/renaming 1                 the rename view
           string lights/scenePopup/editName Evening|          the name being typed (| the cursor)
 """
@@ -52,6 +54,7 @@ SWIPE = 10               # px: the pages moved this far during a press: a swipe,
 GRID_X, GRID_Y, CELL_W, CELL_H, COLUMNS = 92, 14, 170, 172, 4
 CARD_W, CARD_H, CARD_GAP = 238, 220, 12
 NAME_MAX = 20            # characters
+FLIGHT = 0.9             # s: page 1's "[Fly]" (0.8 s) has played; lights/fly back to 0
 OFF_COLORS = ("#3A3A3A", "#262626")       # a scene whose lights are all off
 LEVEL_SAME, HUE_SAME, KELVIN_SAME = 0.03, 4, 150
 
@@ -81,6 +84,7 @@ class Scenes:
         self.active: list[bool] = []
         self.renaming = False
         self.edit = ""                    # the name being typed
+        self.flight: threading.Timer | None = None
 
     # ── homy-hmi ────────────────────────────────────────────────────────────
 
@@ -187,9 +191,9 @@ class Scenes:
         send(f"number {POPUP}/cardX {card_x}")
         send(f"number {POPUP}/cardY {y + 10 + CARD_H / 2}")
         send(f"number {POPUP}/renaming 0")
-        for j in range(len(self.data)):            # the others fade
-            if j != i:
-                send(f"number {LIST}/{j}/dimmed 1")
+        for j in range(len(self.data)):            # the others fade; this one hides under
+            send(f"number {LIST}/{j}/dimmed {2 if j == i else 1}")   # its lifted copy (names
+                                                                      # would overlap while renaming)
         send(f"number {POPUP}/open 1")
         self.popup, self.renaming = i, False
 
@@ -341,7 +345,27 @@ class Scenes:
         self.L._save()
         self._add_item(len(self.data) - 1)
         self.refresh_active()
+        self._fly(self.data[-1]["colors"])
         self.L.log(f"scenes: Scene {n} added ({len(lights)} lights)")
+
+    def _fly(self, colors: list[str]):
+        """the new scene, small, out of page 1's + and off towards page 2"""
+        send = self.L.send
+        send(f"color lights/flyA {colors[0]}")
+        send(f"color lights/flyB {colors[1]}")
+        if self.flight:                          # one still flying: start over
+            self.flight.cancel()
+            send("number lights/fly 0")
+            threading.Timer(0.05, send, ("number lights/fly 1",)).start()
+        else:
+            send("number lights/fly 1")
+        self.flight = threading.Timer(FLIGHT, self._landed)
+        self.flight.daemon = True
+        self.flight.start()
+
+    def _landed(self):
+        self.flight = None
+        self.L.send("number lights/fly 0")
 
     def _update(self, i: int):
         scene = self.data[i]
