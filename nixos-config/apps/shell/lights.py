@@ -110,9 +110,11 @@ import json
 import math
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from light_client import HAClient, LightSender
+from scenes import Scenes
 
 SECRETS = Path.home() / ".config" / "home-app" / "secrets.json"
 STORE = Path.home() / ".config" / "homy" / "lights.json"
@@ -171,6 +173,7 @@ class Lights:
         self.send, self.log = send, log
         self.lock = threading.Lock()
         self.markers: list[dict] = self._load()
+        self.scenes = Scenes(self, self._load_scenes())   # page 2 (scenes.py)
         self.pressed: set[str] = set()           # buttons with a finger down on them
         self.edit = False
         self.wake = threading.Condition(self.lock)    # the jobs thread (_run_jobs)
@@ -224,6 +227,7 @@ class Lights:
             self.send(f"list {LIST} clear")
             for m in range(len(self.markers)):
                 self._add_item(m)
+            self.scenes.ready()
             if not self.started:
                 self.started = True
                 threading.Thread(target=self._run_jobs, daemon=True).start()
@@ -233,6 +237,8 @@ class Lights:
         if not path.startswith("lights/"):
             return False
         with self.lock:
+            if self.scenes.on_number(path, value):
+                return True
             if path == "lights/add":
                 if self._tapped(path, value):
                     self._add()
@@ -309,9 +315,9 @@ class Lights:
         if self.edit:                            # editing: the touched light alone is selected
             if value == 1:
                 self.light_down = time.monotonic()
-                for other in sorted(self.selected - {m}):
+                self._set_selected(m, True)      # first: the selection never empties, so the
+                for other in sorted(self.selected - {m}):   # panel stays and the plan keeps its pan
                     self._set_selected(other, False)
-                self._set_selected(m, True)
             return
         if self.hold_timer:
             self.hold_timer.cancel()
@@ -801,6 +807,7 @@ class Lights:
         mk = self.markers[m]
         self.send(f"number {LIST}/{m}/marker/level {round(mk.get('level', 0.0), 3)}")
         self.send(f"color {LIST}/{m}/marker/color {mk.get('color') or DEFAULT_COLOR}")
+        self.scenes.refresh_active()              # page 2: which scene the lights show now
 
     def _icon(self, m: int) -> int:
         if self.edit:
@@ -819,7 +826,7 @@ class Lights:
 
     def _add(self):
         x, y = self._free_spot()
-        self.markers.append({"x": x, "y": y})
+        self.markers.append({"id": uuid.uuid4().hex[:8], "x": x, "y": y})
         self._save()
         self._add_item(len(self.markers) - 1)
         self._show_edit()                         # (the lights button: not all selected any more)
@@ -896,14 +903,23 @@ class Lights:
             m = {**m, "x": float(m.get("x", PLAN_W / 2)), "y": float(m.get("y", PLAN_H / 2))}
             if "on" in m:                         # saved before level existed
                 m.setdefault("level", 1.0 if m.pop("on") else 0.0)
+            m.setdefault("id", uuid.uuid4().hex[:8])   # what scenes refer to (saved with the next save)
             lights.append(m)
         return lights
+
+    @staticmethod
+    def _load_scenes() -> list[dict]:
+        try:
+            scenes = json.loads(STORE.read_text()).get("scenes", [])
+        except (OSError, json.JSONDecodeError, AttributeError):
+            return []
+        return scenes if isinstance(scenes, list) else []
 
     def _save(self):
         try:
             STORE.parent.mkdir(parents=True, exist_ok=True)
             tmp = STORE.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"markers": self.markers}, indent=2))
+            tmp.write_text(json.dumps({"markers": self.markers, "scenes": self.scenes.store()}, indent=2))
             tmp.replace(STORE)
         except OSError as e:
             self.log(f"lights: cannot save {STORE} ({e})")
