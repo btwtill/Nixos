@@ -4,14 +4,22 @@
                              (started by Qtile's autostart)
     osk show | hide | toggle control the running keyboard; `show` and `toggle`
                              start the daemon first if it isn't running
+    osk show-shell           show it, its keys going to homy-shell instead
+                             (127.0.0.1:47811/key?k=…: text:<c>, BackSpace,
+                             Return, hide) — the Rive HMI's text fields, which
+                             have no X focus to type into; `show` goes back
 
 The keyboard is an unmanaged, always-on-top window that never takes focus, so
 the text field you tapped keeps it. Keys are sent with xdotool, i.e. they
 arrive exactly like real key presses in whatever window is focused.
 """
+import queue
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
+import urllib.request
 
 from PyQt6.QtCore import QCoreApplication, Qt
 from PyQt6.QtGui import QGuiApplication
@@ -51,6 +59,20 @@ def _xdotool(*args: str):
     subprocess.Popen(["xdotool", *args])
 
 
+SHELL_KEY = "http://127.0.0.1:47811/key?k="
+_shell_keys: "queue.Queue[str]" = queue.Queue()
+
+
+def _shell_sender():
+    """one key after the other, in order (each a short HTTP request)"""
+    while True:
+        k = _shell_keys.get()
+        try:
+            urllib.request.urlopen(SHELL_KEY + urllib.parse.quote(k), timeout=1).close()
+        except OSError:
+            pass                                 # homy-shell not running: the key is lost
+
+
 class Keyboard(QWidget):
     def __init__(self):
         super().__init__()
@@ -73,6 +95,8 @@ class Keyboard(QWidget):
         )
         self._shift = False
         self._symbols = False
+        self._to_shell = False                   # show-shell: keys go to homy-shell
+        threading.Thread(target=_shell_sender, daemon=True).start()
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(8, 8, 8, 8)
         self._layout.setSpacing(6)
@@ -116,6 +140,16 @@ class Keyboard(QWidget):
             self._build()
         elif key == HIDE:
             self.hide()
+            if self._to_shell:
+                _shell_keys.put("hide")
+        elif self._to_shell:
+            k = {BACK: "BackSpace", ENTER: "Return", SPACE: "text: "}.get(key)
+            if k is None:
+                k = "text:" + (key.upper() if self._shift else key)
+            _shell_keys.put(k)
+            if self._shift and k.startswith("text:") and key != SPACE:
+                self._shift = False
+                self._build()
         elif key == BACK:
             _xdotool("key", "--clearmodifiers", "BackSpace")
         elif key == ENTER:
@@ -130,7 +164,9 @@ class Keyboard(QWidget):
                 self._build()
 
     def handle(self, command: str):
-        if command == "show" or (command == "toggle" and not self.isVisible()):
+        if command in ("show", "show-shell"):
+            self._to_shell = command == "show-shell"
+        if command in ("show", "show-shell") or (command == "toggle" and not self.isVisible()):
             self.show()
             self.raise_()
         elif command in ("hide", "toggle"):
@@ -177,7 +213,7 @@ def main():
     if cmd == "daemon":
         run_daemon()
         return
-    if cmd not in ("show", "hide", "toggle"):
+    if cmd not in ("show", "show-shell", "hide", "toggle"):
         print(__doc__)
         sys.exit(2)
 

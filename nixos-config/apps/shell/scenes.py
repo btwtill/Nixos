@@ -5,10 +5,13 @@ next to the lights, which it refers to by their id.
   a scene, tapped                    applied (each light's brightness, colour or
                                      colour temperature); tapped while active
                                      (the lights still show it): its lights off
-  a scene, held (HOLD seconds)       the popup: the scene lifted over a dimmed
-                                     page, the card beside it:
+  a scene, held (HOLD seconds)       the popup: the scene lifted, the other scenes
+                                     faded, the card beside it:
                                        Update   the scene takes its lights' state now
-                                       Rename   not built yet
+                                       Rename   the card turns into a text field and the
+                                                on-screen keyboard opens (osk show-shell: its
+                                                keys come here, key()); Save or ⏎ keeps the
+                                                name, the keyboard's hide key goes back
                                        Delete   held until its fill is full (DELETE_HOLD)
                                      a tap beside the card closes it
   Add (+)                            a new scene from the selected lights, or
@@ -21,19 +24,22 @@ scroll offset (lights/pagesX) is watched and a press that moved it is ignored.
 homy-hmi, what the shell watches and sends:
   watch   lights/scenesAdd | lights/allOff                    1 down, 0 up, 2 slid off
           lights/scenes/2/press                               a scene
-          lights/scenePopup/close|card|update|rename|delete   the popup
+          lights/scenePopup/close|card|update|rename|delete|save   the popup
           lights/pagesX                                       the pages' scroll offset
   sends   list lights/scenes add SceneTileInterface           a scene
           color lights/scenes/2/colorA #4FBF3A (and colorB)   its gradient
           string lights/scenes/2/name Evening
           number lights/scenes/2/active 1                     its lights show it
           number lights/scenePopup/open 1, tileX/tileY, cardX/cardY
+          number lights/scenes/2/dimmed 1                     faded while another one's popup is open
+          number lights/scenePopup/renaming 1                 the rename view
+          string lights/scenePopup/editName Evening|          the name being typed (| the cursor)
 """
 from __future__ import annotations
 
 import colorsys
+import subprocess
 import threading
-import time
 
 LIST = "lights/scenes"
 ITEM = "SceneTileInterface"
@@ -44,7 +50,8 @@ DELETE_HOLD = 1.0        # s: Delete held this long deletes (its fill: "Scene po
 SWIPE = 10               # px: the pages moved this far during a press: a swipe, not a tap
 # where the grid puts scene i (page 2: 4 columns of SceneTile, 150 x 172, 20 apart)
 GRID_X, GRID_Y, CELL_W, CELL_H, COLUMNS = 92, 14, 170, 172, 4
-CARD_W, CARD_GAP = 214, 12
+CARD_W, CARD_H, CARD_GAP = 238, 220, 12
+NAME_MAX = 20            # characters
 OFF_COLORS = ("#3A3A3A", "#262626")       # a scene whose lights are all off
 LEVEL_SAME, HUE_SAME, KELVIN_SAME = 0.03, 4, 150
 
@@ -72,6 +79,8 @@ class Scenes:
         self.pages_x = 0.0
         self.press_x = 0.0                # pages_x when a scene was pressed
         self.active: list[bool] = []
+        self.renaming = False
+        self.edit = ""                    # the name being typed
 
     # ── homy-hmi ────────────────────────────────────────────────────────────
 
@@ -79,10 +88,11 @@ class Scenes:
         send = self.L.send
         for path in ("lights/scenesAdd", "lights/allOff", "lights/pagesX"):
             send(f"watch {path}")
-        for name in ("close", "card", "update", "rename", "delete"):
+        for name in ("close", "card", "update", "rename", "delete", "save"):
             send(f"watch {POPUP}/{name}")
         send(f"number {POPUP}/open 0")
-        self.popup = None
+        send(f"number {POPUP}/renaming 0")
+        self.popup, self.renaming = None, False
         send(f"list {LIST} clear")
         self.active = []
         for i in range(len(self.data)):
@@ -175,13 +185,22 @@ class Scenes:
         send(f"number {POPUP}/tileX {x}")
         send(f"number {POPUP}/tileY {y}")
         send(f"number {POPUP}/cardX {card_x}")
-        send(f"number {POPUP}/cardY {y + 108}")
+        send(f"number {POPUP}/cardY {y + 10 + CARD_H / 2}")
+        send(f"number {POPUP}/renaming 0")
+        for j in range(len(self.data)):            # the others fade
+            if j != i:
+                send(f"number {LIST}/{j}/dimmed 1")
         send(f"number {POPUP}/open 1")
-        self.popup = i
+        self.popup, self.renaming = i, False
 
     def _close(self):
         self._cancel_delete()
+        if self.renaming:
+            self._keyboard("hide")
+        self.renaming = False
         self.L.send(f"number {POPUP}/open 0")
+        for j in range(len(self.data)):
+            self.L.send(f"number {LIST}/{j}/dimmed 0")
         self.popup = None
 
     def _popup_press(self, name: str, path: str, value: float):
@@ -195,12 +214,73 @@ class Scenes:
                 self.delete_timer.start()
             else:
                 self._cancel_delete()                # let go early: nothing happens
-        elif name in ("close", "update", "rename") and self.L._tapped(path, value):
+        elif name in ("close", "update", "rename", "save") and self.L._tapped(path, value):
             if name == "update":
                 self._update(self.popup)
+                self._close()
             elif name == "rename":
-                self.L.log("scenes: rename (not built yet)")
-            self._close()
+                self._start_rename()
+            elif name == "save":
+                self._save_name()
+            else:
+                self._close()                        # a tap beside the card (renaming: not saved)
+
+    # ── renaming ────────────────────────────────────────────────────────────
+
+    def _start_rename(self):
+        i, send = self.popup, self.L.send
+        self.renaming = True
+        self.edit = self.data[i].get("name", "")
+        self._show_edit()
+        row = i // COLUMNS
+        if row:                                      # the keyboard covers the lower half: the card up
+            send(f"number {POPUP}/cardY {GRID_Y + 10 + CARD_H / 2}")
+        send(f"number {POPUP}/renaming 1")
+        self._keyboard("show-shell")
+
+    def _show_edit(self):
+        self.L.send(f"string {POPUP}/editName {self.edit}|")
+        self.L.send(f"string {POPUP}/tile/name {self.edit}")
+
+    def _save_name(self):
+        i, name = self.popup, self.edit.strip()
+        if name:
+            self.data[i]["name"] = name
+            self._show(i)
+            self.L._save()
+            self.L.log(f"scenes: renamed to {name}")
+        self._close()
+
+    def _back_to_actions(self):
+        self.renaming = False
+        i = self.popup
+        self.L.send(f"string {POPUP}/tile/name {self.data[i].get('name', '')}")
+        self.L.send(f"number {POPUP}/cardY {GRID_Y + (i // COLUMNS) * CELL_H + 10 + CARD_H / 2}")
+        self.L.send(f"number {POPUP}/renaming 0")
+
+    def key(self, k: str):
+        """a key from the on-screen keyboard (osk show-shell): text:<c>, BackSpace,
+        Return, hide (its hide key: back to the actions)"""
+        if not self.renaming or self.popup is None:
+            return
+        if k.startswith("text:"):
+            if len(self.edit) < NAME_MAX:
+                self.edit += k[5:]
+        elif k == "BackSpace":
+            self.edit = self.edit[:-1]
+        elif k == "Return":
+            self._save_name()
+            return
+        elif k == "hide":
+            self._back_to_actions()
+            return
+        self._show_edit()
+
+    def _keyboard(self, command: str):
+        try:
+            subprocess.Popen(["osk", command], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            self.L.log(f"scenes: on-screen keyboard unavailable ({e})")
 
     def _cancel_delete(self):
         if self.delete_timer:

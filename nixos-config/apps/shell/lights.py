@@ -233,6 +233,11 @@ class Lights:
                 threading.Thread(target=self._run_jobs, daemon=True).start()
                 threading.Thread(target=self._poll_ha, daemon=True).start()
 
+    def key(self, k: str):
+        """a key from the on-screen keyboard, sent to the shell (scene rename)"""
+        with self.lock:
+            self.scenes.key(k)
+
     def on_number(self, path: str, value: float) -> bool:
         if not path.startswith("lights/"):
             return False

@@ -14,7 +14,8 @@ keeps the HMI window below them).
                      "image lights/floorplan/image F" the apartment's floorplan
 
 and connects it to the system: taps switch Qtile groups, Qtile reports group
-changes to 127.0.0.1:47811/group?name=… (its setgroup hook), colours follow
+changes to 127.0.0.1:47811/group?name=… (its setgroup hook), the on-screen
+keyboard's keys to …/key?k=… while a scene is renamed, colours follow
 the homy-theme service (127.0.0.1:47820/events).
 """
 from __future__ import annotations
@@ -219,6 +220,13 @@ def main():
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             url = urllib.parse.urlparse(self.path)
+            if url.path == "/key":                # the on-screen keyboard (osk show-shell): a scene's name
+                key = urllib.parse.parse_qs(url.query).get("k", [""])[0]
+                self.send_response(204)
+                self.end_headers()
+                if key:
+                    hmi.lights.key(key)
+                return
             if url.path != "/group":
                 self.send_error(404)
                 return
