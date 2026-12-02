@@ -23,7 +23,9 @@
                                                 the list scrolls
                                        Delete   removes the light
   the side panel                     slides in while any light is selected; the
-                                     pages don't scroll. Not editing: the
+                                     pages don't scroll, the plan can be dragged
+                                     sideways (also while editing) to show what
+                                     the panel covers. Not editing: the
                                      control page for the selected lights:
                                        ring     brightness
                                        switch   (upright) colour wheel ↔ temperature
@@ -867,7 +869,8 @@ class Lights:
         self.send(f"number lights/panel {1 if self.selected else 0}")
         all_selected = bool(self.markers) and len(self.selected) == len(self.markers) and not self.edit
         self.send(f"number lights/allSelected {1 if all_selected else 0}")
-        pannable = bool(self.selected) and not self.edit   # editing drags lights, not the plan
+        pannable = bool(self.selected)            # the panel is open, editing too (a drag on a
+                                                  # light moves the light: its drag area blocks the pan)
         self.send(f"number lights/panArea {1 if pannable else 0}")
         if not self.selected and self.pan:        # the panel closed: the plan back in its place
             self.pan = 0.0
