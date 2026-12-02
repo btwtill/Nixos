@@ -7,7 +7,8 @@ next to the lights, which it refers to by their id.
                                      (the lights still show it): its lights off
   a scene, held (HOLD seconds)       the popup: the scene lifted, the other scenes
                                      faded, the card beside it:
-                                       Update   the scene takes its lights' state now
+                                       Update   the scene takes its lights' state now,
+                                                and every light that is on joins it
                                        Rename   the card turns into a text field and the
                                                 on-screen keyboard opens (osk show-shell: its
                                                 keys come here, key()); Save or ⏎ keeps the
@@ -19,13 +20,15 @@ next to the lights, which it refers to by their id.
   page 1's power (first button)      every light off
 
 A page swipe that starts on a scene is neither a tap nor a hold: the pages'
-scroll offset (lights/pagesX) is watched and a press that moved it is ignored.
+scroll offset (lights/pagesX) is watched and a press that moved it is ignored;
+so is one that scrolled the grid of scenes (lights/scenesY), which scrolls once
+there are more than two rows.
 
 homy-hmi, what the shell watches and sends:
   watch   lights/scenesAdd | lights/allOff                    1 down, 0 up, 2 slid off
           lights/scenes/2/press                               a scene
           lights/scenePopup/close|card|update|rename|delete|save   the popup
-          lights/pagesX                                       the pages' scroll offset
+          lights/pagesX | lights/scenesY                      the pages' and the grid's scroll offset
   sends   list lights/scenes add SceneTileInterface           a scene
           color lights/scenes/2/colorA #4FBF3A (and colorB)   its gradient
           string lights/scenes/2/name Evening
@@ -46,7 +49,8 @@ import threading
 LIST = "lights/scenes"
 ITEM = "SceneTileInterface"
 POPUP = "lights/scenePopup"
-MAX = 8                  # what fits on the page (no scrolling yet)
+MAX = 60                 # a sanity limit (the grid scrolls)
+PAGE_H = 520             # the app area: the card stays inside it
 HOLD = 0.5               # s: a scene held this long opens its popup
 DELETE_HOLD = 1.0        # s: Delete held this long deletes (its fill: "Scene popup: delete hold 1 s")
 SWIPE = 10               # px: the pages moved this far during a press: a swipe, not a tap
@@ -81,6 +85,8 @@ class Scenes:
         self.popup: int | None = None     # the scene the popup is about
         self.pages_x = 0.0
         self.press_x = 0.0                # pages_x when a scene was pressed
+        self.scenes_y = 0.0               # the grid's scroll offset (negative: scrolled down)
+        self.press_y = 0.0
         self.active: list[bool] = []
         self.renaming = False
         self.edit = ""                    # the name being typed
@@ -90,7 +96,7 @@ class Scenes:
 
     def ready(self):
         send = self.L.send
-        for path in ("lights/scenesAdd", "lights/allOff", "lights/pagesX"):
+        for path in ("lights/scenesAdd", "lights/allOff", "lights/pagesX", "lights/scenesY"):
             send(f"watch {path}")
         for name in ("close", "card", "update", "rename", "delete", "save"):
             send(f"watch {POPUP}/{name}")
@@ -119,8 +125,12 @@ class Scenes:
     def on_number(self, path: str, value: float) -> bool:
         if path == "lights/pagesX":
             self.pages_x = value
-            if self.hold_timer and abs(value - self.press_x) > SWIPE:
+            if self.hold_timer and self._moved():
                 self._cancel_hold()                  # a swipe: no popup
+        elif path == "lights/scenesY":
+            self.scenes_y = value
+            if self.hold_timer and self._moved():
+                self._cancel_hold()                  # the grid scrolled: no popup
         elif path == "lights/scenesAdd":
             if self.L._tapped(path, value):
                 self._add()
@@ -142,7 +152,7 @@ class Scenes:
             return
         if value == 1:
             self.held = False
-            self.press_x = self.pages_x
+            self.press_x, self.press_y = self.pages_x, self.scenes_y
             self._cancel_hold()
             self.hold_timer = threading.Timer(HOLD, self._hold, (i,))
             self.hold_timer.daemon = True
@@ -150,9 +160,12 @@ class Scenes:
             return
         pending = self.hold_timer is not None
         self._cancel_hold()
-        swiped = abs(self.pages_x - self.press_x) > SWIPE
-        if value == 0 and pending and not self.held and not swiped:
+        if value == 0 and pending and not self.held and not self._moved():
             self._tap(i)
+
+    def _moved(self) -> bool:
+        """the pages or the grid scrolled during the current press: no tap, no hold"""
+        return abs(self.pages_x - self.press_x) > SWIPE or abs(self.scenes_y - self.press_y) > SWIPE
 
     def _cancel_hold(self):
         if self.hold_timer:
@@ -161,7 +174,7 @@ class Scenes:
 
     def _hold(self, i: int):
         with self.L.lock:
-            if self.hold_timer is None or abs(self.pages_x - self.press_x) > SWIPE:
+            if self.hold_timer is None or self._moved():
                 return
             self.hold_timer = None
             self.held = True
@@ -178,7 +191,7 @@ class Scenes:
     def _open(self, i: int):
         send, scene = self.L.send, self.data[i]
         col, row = i % COLUMNS, i // COLUMNS
-        x, y = GRID_X + col * CELL_W, GRID_Y + row * CELL_H
+        x, y = GRID_X + col * CELL_W, GRID_Y + row * CELL_H + self.scenes_y
         right = x + 150 + CARD_GAP + CARD_W <= 844 - 8       # beside the tile, where there's room
         card_x = x + 150 + CARD_GAP + CARD_W / 2 if right else x - CARD_GAP - CARD_W / 2
         a, b = scene.get("colors") or OFF_COLORS
@@ -189,13 +202,18 @@ class Scenes:
         send(f"number {POPUP}/tileX {x}")
         send(f"number {POPUP}/tileY {y}")
         send(f"number {POPUP}/cardX {card_x}")
-        send(f"number {POPUP}/cardY {y + 10 + CARD_H / 2}")
+        send(f"number {POPUP}/cardY {self._card_y(y)}")
         send(f"number {POPUP}/renaming 0")
         for j in range(len(self.data)):            # the others fade; this one hides under
             send(f"number {LIST}/{j}/dimmed {2 if j == i else 1}")   # its lifted copy (names
                                                                       # would overlap while renaming)
         send(f"number {POPUP}/open 1")
         self.popup, self.renaming = i, False
+
+    @staticmethod
+    def _card_y(tile_y: float) -> float:
+        """the card's centre: level with the tile, but on the page"""
+        return max(CARD_H / 2 + 8, min(PAGE_H - CARD_H / 2 - 8, tile_y + 10 + CARD_H / 2))
 
     def _close(self):
         self._cancel_delete()
@@ -259,7 +277,7 @@ class Scenes:
         self.renaming = False
         i = self.popup
         self.L.send(f"string {POPUP}/tile/name {self.data[i].get('name', '')}")
-        self.L.send(f"number {POPUP}/cardY {GRID_Y + (i // COLUMNS) * CELL_H + 10 + CARD_H / 2}")
+        self.L.send(f"number {POPUP}/cardY {self._card_y(GRID_Y + (i // COLUMNS) * CELL_H + self.scenes_y)}")
         self.L.send(f"number {POPUP}/renaming 0")
 
     def key(self, k: str):
@@ -332,7 +350,7 @@ class Scenes:
         if self.L.edit or not self.L.markers:
             return
         if len(self.data) >= MAX:
-            self.L.log(f"scenes: the page holds {MAX} scenes (no scrolling yet)")
+            self.L.log(f"scenes: {MAX} scenes, no more")
             return
         ms = sorted(self.L.selected) or list(range(len(self.L.markers)))
         lights = self._capture(ms)
@@ -370,8 +388,9 @@ class Scenes:
     def _update(self, i: int):
         scene = self.data[i]
         ids = {mk["id"]: m for m, mk in enumerate(self.L.markers)}
-        ms = [ids[k] for k in scene["lights"] if k in ids]
-        scene["lights"] = self._capture(ms)
+        ms = {ids[k] for k in scene["lights"] if k in ids}       # its lights (still there) …
+        ms |= {m for m, mk in enumerate(self.L.markers) if mk.get("level", 0) > 0}   # … and all that are on
+        scene["lights"] = self._capture(sorted(ms))
         scene["colors"] = self._colors(scene["lights"])
         self._show(i)
         self.L._save()
