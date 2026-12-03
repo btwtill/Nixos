@@ -231,6 +231,9 @@ class Scenes:
             self._keyboard("hide")
         self.renaming = False
         self.L.send(f"number {POPUP}/open 0")
+        for path, name in POPUP_PRESSES.items():     # its rows back at rest (a delete closes it
+            if path.endswith("/press"):               # under the finger: the release never comes)
+                self.L.send(f"number {path} 0")
         for j in range(len(self.data)):
             self.L.send(f"number {LIST}/{j}/dimmed 0")
         self.popup = None
@@ -416,8 +419,8 @@ class Scenes:
         ids = {mk["id"]: m for m, mk in enumerate(L.markers)}
         for key, state in scene["lights"].items():
             m = ids.get(key)
-            if m is None:
-                continue                              # the light was deleted
+            if m is None or not L._connected(m):
+                continue                              # deleted, or no HA light (stays off)
             mk = L.markers[m]
             level = 0.0 if off else state.get("level", 0.0)
             if mk.get("level", 0) > 0 and level == 0:
@@ -465,7 +468,7 @@ class Scenes:
 
     def refresh_active(self):
         """a scene is active while all its (still existing) lights show it"""
-        ids = {mk.get("id"): mk for mk in self.L.markers}
+        ids = {mk.get("id"): mk for mk in self.L.markers if mk.get("entities")}   # (unconnected: always off)
         for i, scene in enumerate(self.data):
             known = [(ids[k], s) for k, s in scene["lights"].items() if k in ids]
             active = bool(known) and all(self._matches(mk, s) for mk, s in known)

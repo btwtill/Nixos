@@ -339,10 +339,16 @@ class Lights:
             self._toggle_level(m)
         # 2: slid off, nothing
 
+    def _connected(self, m: int) -> bool:
+        """light m has a Home Assistant light; one without stays off, without a colour"""
+        return bool(self.markers[m].get("entities"))
+
     def _toggle_level(self, m: int):
-        """on/off: on, back to the brightness it had. Not connected: only its look."""
+        """on/off: on, back to the brightness it had. Not connected: nothing."""
         mk = self.markers[m]
-        if mk.get("entities") and self.ha_ok is False:
+        if not self._connected(m):
+            return
+        if self.ha_ok is False:
             self.log("lights: Home Assistant not reachable, the light can't be switched")
             return                                # (its look stays what the light really does)
         if mk.get("level", 0) > 0:
@@ -613,7 +619,7 @@ class Lights:
         if not lights:
             return
         mode = "color" if self.markers[lights[0]].get("mode") == "temperature" else "temperature"
-        for m in lights:                          # the lights take that mode's colour (if they have one)
+        for m in filter(self._connected, lights):  # the lights take that mode's colour (if they have one)
             mk = self.markers[m]
             mk["mode"] = mode
             if mode == "temperature" and "kelvin" in mk:
@@ -632,7 +638,7 @@ class Lights:
         lights = self._control_lights()
         if lights and abs(level - self.markers[lights[0]].get("level", 0.0)) < 0.005:
             return                                # what was shown here, reported back: no change
-        for m in lights:
+        for m in filter(self._connected, lights):
             mk = self.markers[m]
             if mk.get("level", 0) > 0 and level == 0:
                 mk["last_level"] = mk["level"]
@@ -653,7 +659,7 @@ class Lights:
             return
         color = _hue_hex(hue)
         self.send(f"color {PANEL}/wheel/color {color}")
-        for m in lights:
+        for m in filter(self._connected, lights):
             on = self._turned_on(m)
             self.markers[m].update(hue=hue, color=color)
             self._show_state(m)
@@ -667,7 +673,7 @@ class Lights:
         if lights and abs(kelvin - self.markers[lights[0]].get("kelvin", -100)) < 10:
             return
         color = _temperature_hex(t)
-        for m in lights:
+        for m in filter(self._connected, lights):
             on = self._turned_on(m)
             self.markers[m].update(kelvin=kelvin, color=color)
             self._show_state(m)
@@ -757,6 +763,7 @@ class Lights:
         entities = self.markers[m].setdefault("entities", [])
         e = self.ha_lights[row]["entity_id"]
         entities[:] = [] if e in entities else [e]
+        self._show_state(m)                       # (none any more: off)
         self._save()
         self._show_settings()
         self._show_edit_item(m)
@@ -810,8 +817,12 @@ class Lights:
 
     def _show_state(self, m: int):
         mk = self.markers[m]
-        self.send(f"number {LIST}/{m}/marker/level {round(mk.get('level', 0.0), 3)}")
-        self.send(f"color {LIST}/{m}/marker/color {mk.get('color') or DEFAULT_COLOR}")
+        if not self._connected(m) and mk.get("level", 0) > 0:
+            mk["level"] = 0.0                     # (switched on before it lost its HA light)
+        level = mk.get("level", 0.0) if self._connected(m) else 0.0
+        color = (mk.get("color") or DEFAULT_COLOR) if self._connected(m) else DEFAULT_COLOR
+        self.send(f"number {LIST}/{m}/marker/level {round(level, 3)}")
+        self.send(f"color {LIST}/{m}/marker/color {color}")
         self.scenes.refresh_active()              # page 2: which scene the lights show now
 
     def _icon(self, m: int) -> int:
