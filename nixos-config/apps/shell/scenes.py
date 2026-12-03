@@ -27,7 +27,9 @@ there are more than two rows.
 homy-hmi, what the shell watches and sends:
   watch   lights/scenesAdd | lights/allOff                    1 down, 0 up, 2 slid off
           lights/scenes/2/press                               a scene
-          lights/scenePopup/close|card|update|rename|delete|save   the popup
+          lights/scenePopup/close|card                        the popup: beside the card, the card
+          lights/scenePopup/actions/update|rename|delete/press   its rows (PopupRow)
+          lights/scenePopup/renameCard/save/press             the rename view's Save
           lights/pagesX | lights/scenesY                      the pages' and the grid's scroll offset
   sends   list lights/scenes add SceneTileInterface           a scene
           color lights/scenes/2/colorA #4FBF3A (and colorB)   its gradient
@@ -38,7 +40,7 @@ homy-hmi, what the shell watches and sends:
                                                               (2: hidden, its own popup's copy is over it)
           color lights/flyA|flyB #hex, number lights/fly 1    a new scene flies off page 1's +
           number lights/scenePopup/renaming 1                 the rename view
-          string lights/scenePopup/editName Evening|          the name being typed (| the cursor)
+          string lights/scenePopup/renameCard/editName Evening|   the name being typed (| the cursor)
 """
 from __future__ import annotations
 
@@ -47,6 +49,14 @@ import subprocess
 import threading
 
 LIST = "lights/scenes"
+POPUP_PRESSES = {          # the popup's presses (its rows are PopupRow components) → what they are
+    "lights/scenePopup/close": "close",
+    "lights/scenePopup/card": "card",
+    "lights/scenePopup/actions/update/press": "update",
+    "lights/scenePopup/actions/rename/press": "rename",
+    "lights/scenePopup/actions/delete/press": "delete",
+    "lights/scenePopup/renameCard/save/press": "save",
+}
 ITEM = "SceneTileInterface"
 POPUP = "lights/scenePopup"
 MAX = 60                 # a sanity limit (the grid scrolls)
@@ -98,8 +108,8 @@ class Scenes:
         send = self.L.send
         for path in ("lights/scenesAdd", "lights/allOff", "lights/pagesX", "lights/scenesY"):
             send(f"watch {path}")
-        for name in ("close", "card", "update", "rename", "delete", "save"):
-            send(f"watch {POPUP}/{name}")
+        for path in POPUP_PRESSES:
+            send(f"watch {path}")
         send(f"number {POPUP}/open 0")
         send(f"number {POPUP}/renaming 0")
         self.popup, self.renaming = None, False
@@ -139,8 +149,8 @@ class Scenes:
                 self._all_off()
         elif path.startswith(LIST + "/") and path.endswith("/press"):
             self._press(int(path.split("/")[2]), value)
-        elif path.startswith(POPUP + "/"):
-            self._popup_press(path.split("/")[2], path, value)
+        elif path in POPUP_PRESSES:
+            self._popup_press(POPUP_PRESSES[path], path, value)
         else:
             return False
         return True
@@ -261,7 +271,7 @@ class Scenes:
         self._keyboard("show-shell")
 
     def _show_edit(self):
-        self.L.send(f"string {POPUP}/editName {self.edit}|")
+        self.L.send(f"string {POPUP}/renameCard/editName {self.edit}|")
         self.L.send(f"string {POPUP}/tile/name {self.edit}")
 
     def _save_name(self):

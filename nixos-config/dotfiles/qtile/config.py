@@ -195,8 +195,8 @@ _NAMED_GROUPS = {
 _startup_queue = deque(["3", "5"])
 
 if _hostname in HMI_HOSTS:
-    # these apps are drawn by the HMI itself (homy-neo-hmi: HomeApp, LightsApp)
-    startup_layout = [(group, cmd) for group, cmd in startup_layout if cmd not in ("home-app", "lights-app")]
+    # these apps are drawn by the HMI itself (homy-neo-hmi: HomeApp, LightsApp, MusicApp)
+    startup_layout = [(group, cmd) for group, cmd in startup_layout if cmd not in ("home-app", "lights-app", "music-app")]
 
 # ----------------------
 # Launcher apps — every app started from the app menu gets its own group

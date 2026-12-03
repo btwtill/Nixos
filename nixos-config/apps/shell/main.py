@@ -32,6 +32,7 @@ from pathlib import Path
 
 from home import Home
 from lights import Lights
+from music import Music
 from power import Power
 
 UI = Path(os.environ.get("HOMY_UI_DIR", "/run/current-system/sw/share/homy/ui"))
@@ -57,7 +58,8 @@ MENU = ("topbar", 1)              # also highlighted while a launcher app (app:<
 # area shows (the slots in homy-neo-hmi's AppArea). Any other group: -1, no
 # Rive app; that group's windows are tiled over the app area.
 RIVE_APPS = {"1": 0,              # Home
-             "2": 1}              # Lights
+             "2": 1,              # Lights
+             "4": 2}              # Music
 NO_RIVE_APP = -1
 
 # The apartment's floorplan, shown by the Lights app (homy-neo-hmi's FloorPlan
@@ -100,10 +102,12 @@ class Hmi:
         self.theme: dict[str, str] = {}
         self.home = Home(self.send, log)
         self.lights = Lights(self.send, log)
+        self.music = Music(self.send, log)
         self.power = Power(self.send, log, self._unhighlight_power)
 
     def start(self):
         self.home.start()
+        self.music.start()
         threading.Thread(target=self._run, daemon=True).start()
         threading.Thread(target=self._clock, daemon=True).start()
 
@@ -174,6 +178,7 @@ class Hmi:
             self.send(f"string bottombar/time {time.strftime('%H:%M')}")
             self.home.ready()
             self.lights.ready()
+            self.music.ready()
             self.power.ready()
             if FLOORPLAN.is_file():
                 self.send(f"image lights/floorplan/image {FLOORPLAN}")
@@ -191,6 +196,8 @@ class Hmi:
         elif kind == "number" and self.home.on_number(path, float(value)):
             pass
         elif kind == "number" and self.lights.on_number(path, float(value)):
+            pass
+        elif kind == "number" and self.music.on_number(path, float(value)):
             pass
         elif kind == "number" and self.power.on_number(path, float(value)):
             pass

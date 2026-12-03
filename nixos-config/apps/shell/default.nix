@@ -7,7 +7,7 @@
 # the theme service. Plain Python, no Qt. See main.py.
 pkgs.stdenv.mkDerivation {
   pname   = "homy-shell";
-  version = "0.9.0";
+  version = "0.10.0";
 
   src = ./.;
 
@@ -16,6 +16,7 @@ pkgs.stdenv.mkDerivation {
     install -Dm644 home.py $out/lib/homy-shell/home.py
     install -Dm644 lights.py $out/lib/homy-shell/lights.py
     install -Dm644 scenes.py $out/lib/homy-shell/scenes.py
+    install -Dm644 music.py $out/lib/homy-shell/music.py
     install -Dm644 power.py $out/lib/homy-shell/power.py
     # shared with the PyQt apps: Home Assistant client, AirPlay remote (both stdlib only)
     install -Dm644 ${../home/ha_client.py} $out/lib/homy-shell/ha_client.py
